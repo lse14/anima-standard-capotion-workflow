@@ -207,7 +207,9 @@ export function App() {
   };
   const selectTagger = (resourceId: string) => {
     const resource = resourceCatalog?.resources.find((item) => item.resourceId === resourceId);
-    if (!resourceSelectable(resource)) return;
+    // resourceSelectable already rejects a missing catalog entry; the explicit
+    // check narrows the type so the E621 branch can read resource.resourceId.
+    if (!resource || !resourceSelectable(resource)) return;
     invalidatePreflight();
     setDraft((current) => {
       let next = replaceDraftValue(current, "caption", {
