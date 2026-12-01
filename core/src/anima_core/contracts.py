@@ -427,6 +427,8 @@ def validate_job_config(
     required_nl_fields = base_nl_fields - {"apiProfileId", "apiPolicy", "apiRuntime"}
     v6_nl_fields = {"captionPreset", "lengthDistribution", "lengthSeed"}
     allowed_nl_fields = base_nl_fields | (v6_nl_fields if job_config_supports_nl_v4(config.schemaVersion) else set())
+    if config.schemaVersion == CURRENT_JOB_CONFIG_SCHEMA_VERSION:
+        allowed_nl_fields |= {"artistInjection"}
     if not isinstance(nl, dict) or not required_nl_fields.issubset(nl) or set(nl) - allowed_nl_fields:
         raise ValueError("nl configuration fields are invalid")
     if "apiRuntime" in nl:
@@ -470,6 +472,10 @@ def validate_job_config(
         length_seed = nl.get("lengthSeed")
         if not isinstance(length_seed, str) or not length_seed.strip() or len(length_seed.encode("utf-8")) > 256:
             raise ValueError("nl lengthSeed must be non-blank and at most 256 UTF-8 bytes")
+    if "artistInjection" in nl:
+        injection = nl["artistInjection"]
+        if not isinstance(injection, dict) or set(injection) != {"enabled"} or type(injection.get("enabled")) is not bool:
+            raise ValueError("nl artistInjection is invalid")
     if config.schemaVersion == CURRENT_JOB_CONFIG_SCHEMA_VERSION:
         api_policy = nl.get("apiPolicy")
         if api_policy is not None and (not isinstance(api_policy, dict) or "concurrency" in api_policy):

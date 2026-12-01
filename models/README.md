@@ -8,7 +8,7 @@
 
 | 类型 | 正式位置 | 说明 |
 | --- | --- | --- |
-| Caption Tagger | `resource-library/tagging-models/` | E621/Danbooru 图片标签模型 |
+| Caption Tagger | `resource-library/tagging-models/` | E621 默认模型，以及可选的 Danbooru / PixAI 本地模型 |
 | Classification Index | `resource-library/classification-indexes/` | 分类、count 与词表索引 |
 | Replacement Index | `resource-library/replacement-indexes/` | E621 替换规则 |
 | Policy Model | `resource-library/dropout-models/` | 可选质量评分模型 |
@@ -33,6 +33,7 @@ runtime 都不应提交到 Git。
 
 ## 上游来源
 
+- PixAI Tagger v1.0（可选，不随仓库分发）：<https://huggingface.co/pixai-labs/pixai-tagger-v1.0>
 - CL Tagger v2：<https://huggingface.co/cella110n/cl_tagger_v2/tree/main/v2_00>
 - WD EVA02-Large v3：<https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3>
 - Qwen3 0.6B tokenizer：<https://huggingface.co/Qwen/Qwen3-0.6B>

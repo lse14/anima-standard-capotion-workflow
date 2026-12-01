@@ -16,6 +16,7 @@ CATEGORIES = ["general", "character", "species", "rating"]
 V2_LAYOUTS: dict[str, frozenset[str]] = {
     "cl-tagger-v2-onnx-v1": frozenset({"model", "modelData", "metadata", "vocabulary", "thresholds"}),
     "wd-eva02-large-tagger-v3-onnx-v1": frozenset({"model", "selectedTags", "preprocess", "thresholds"}),
+    "pixai-tagger-v1-onnx-v1": frozenset({"model", "vocabulary", "preprocess", "thresholds"}),
 }
 RESOURCE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 CATEGORY_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -116,8 +117,9 @@ def _positive(value: object, field: str) -> int:
     return value
 
 
-def _category_list(value: object, field: str, *, lowercase: bool) -> list[str]:
-    if not isinstance(value, list) or not 1 <= len(value) <= 64:
+def _category_list(value: object, field: str, *, lowercase: bool, allow_empty: bool = False) -> list[str]:
+    minimum = 0 if allow_empty else 1
+    if not isinstance(value, list) or not minimum <= len(value) <= 64:
         raise CaptionResourceError(f"{field} is invalid")
     result = [_text(item, field, max_bytes=64) for item in value]
     if lowercase and any(not CATEGORY_ID.fullmatch(item) for item in result):
@@ -136,7 +138,9 @@ def _validate_v2_metadata(value: object) -> dict[str, object]:
         raise CaptionResourceError("catalog tagging model metadata is invalid")
     model_categories = _category_list(value["modelCategories"], "metadata.modelCategories", lowercase=False)
     adjustable = _category_list(value["adjustableCategories"], "metadata.adjustableCategories", lowercase=True)
-    excluded = _category_list(value["excludedCategories"], "metadata.excludedCategories", lowercase=True)
+    excluded = _category_list(
+        value["excludedCategories"], "metadata.excludedCategories", lowercase=True, allow_empty=True,
+    )
     normalized_model = [item.lower() for item in model_categories]
     fingerprint = value["vocabularyFingerprint"]
     if (
@@ -319,7 +323,7 @@ def _load_catalog_resource(
         entrypoint_paths[role] = path
         file_records[relative] = record
     if schema_version == 2:
-        vocabulary_role = "vocabulary" if runtime_format == "cl-tagger-v2-onnx-v1" else "selectedTags"
+        vocabulary_role = "selectedTags" if runtime_format == "wd-eva02-large-tagger-v3-onnx-v1" else "vocabulary"
         vocabulary_record = normalized_records[normalized_entrypoints[vocabulary_role]]
         if normalized_metadata["vocabularyFingerprint"] != vocabulary_record["sha256"]:
             raise CaptionResourceError("vocabulary fingerprint does not match its resource file")

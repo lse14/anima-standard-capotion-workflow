@@ -137,6 +137,7 @@ class NlWorkItemV1:
     lengthTier: str | None = None
     primaryCharacterName: str | None = None
     userSupplement: str | None = None
+    knownArtist: str | None = None
 
 
 def parse_hello(value: object) -> NlHelloV1:
@@ -215,7 +216,15 @@ def parse_process(value: object) -> tuple[tuple[NlWorkItemV1, ...], int]:
         work = _object(raw, "nl work item")
         fields = {"schemaVersion", "sampleId", "leaseId", "relativeImagePath", "imagePath", "jsonContext"}
         v6_fields = fields | {"captionPreset", "lengthTier", "primaryCharacterName", "userSupplement", "ocrContext"}
-        if set(work) not in (fields, fields | {"ocrContext"}, v6_fields):
+        allowed_fields = (
+            fields,
+            fields | {"ocrContext"},
+            fields | {"knownArtist"},
+            fields | {"ocrContext", "knownArtist"},
+            v6_fields,
+            v6_fields | {"knownArtist"},
+        )
+        if set(work) not in allowed_fields:
             raise NlProtocolError("nl work item fields are invalid")
         if work["schemaVersion"] != 1 or type(work["sampleId"]) is not int or work["sampleId"] < 1:
             raise NlProtocolError("nl work identity is invalid")
@@ -232,7 +241,12 @@ def parse_process(value: object) -> tuple[tuple[NlWorkItemV1, ...], int]:
         has_ocr_context = "ocrContext" in work
         ocr_context = None if work.get("ocrContext") is None else _ocr_context(work["ocrContext"])
         caption_preset = length_tier = primary_character_name = user_supplement = None
-        if set(work) == v6_fields:
+        known_artist = None
+        if "knownArtist" in work:
+            known_artist = _string(work["knownArtist"], "knownArtist", 2_048)
+            if not known_artist.startswith("@") or any(character in known_artist for character in "\r\n"):
+                raise NlProtocolError("knownArtist must be an @handle")
+        if set(work) - {"knownArtist"} == v6_fields:
             caption_preset = work["captionPreset"]
             if caption_preset not in CAPTION_PRESETS:
                 raise NlProtocolError("captionPreset is invalid")
@@ -259,6 +273,7 @@ def parse_process(value: object) -> tuple[tuple[NlWorkItemV1, ...], int]:
             length_tier,
             primary_character_name,
             user_supplement,
+            known_artist,
         ))
     if len({(work.sampleId, work.leaseId) for work in parsed}) != len(parsed):
         raise NlProtocolError("nl process items are duplicated")

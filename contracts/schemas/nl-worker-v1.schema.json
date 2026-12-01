@@ -114,7 +114,8 @@
         "primaryCharacterName": {"type": ["string", "null"], "maxLength": 512},
         "userSupplement": {"type": "string", "maxLength": 16384},
         "jsonContext": {"type": ["string", "null"], "maxLength": 262144},
-        "ocrContext": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/ocrContext"}]}
+        "ocrContext": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/ocrContext"}]},
+        "knownArtist": {"type": "string", "minLength": 2, "maxLength": 2048, "pattern": "^@[^\\r\\n\\u0000]+$"}
       },
       "allOf": [
         {"if": {"properties": {"captionPreset": {"enum": ["character", "moss-character"]}}, "required": ["captionPreset"]}, "then": {"properties": {"primaryCharacterName": {"type": "string", "minLength": 1}}, "required": ["primaryCharacterName"]}},

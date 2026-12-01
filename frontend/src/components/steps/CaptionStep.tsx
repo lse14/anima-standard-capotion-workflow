@@ -1,7 +1,7 @@
 import { ResourcePicker, resourceSelectable, type ResourcePickerProps } from "../ResourcePicker";
 import { FormField, ToggleField, type FieldGuidanceCopy } from "../FormField";
 import { ModuleBatchField } from "../ModuleBatchField";
-import type { Draft } from "../../draft";
+import { PIXAI_TAGGER_RESOURCE_ID, type Draft } from "../../draft";
 import type { UiLanguage } from "../../i18n";
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
@@ -71,6 +71,7 @@ export function CaptionStep({
       selectionDisabled={captionOff} refreshDisabled={taskLocked} note={copy.captionModelHelp} copy={resourcePickerCopy}
       onChange={onSelectTagger} onRefresh={onRefreshResources}
     />
+    {draft.caption.resourceId === PIXAI_TAGGER_RESOURCE_ID && <p className="hint" data-pixai-tagger-hint>{t("pixaiTaggerHint")}</p>}
     <ToggleField id="caption-overwrite-txt" label={t("overwriteTxt")} checked={draft.caption.overwriteTxt} disabled={taskLocked || rebuild || inputTxtNl || draft.caption.inputTxtMode === "tag"} onChange={(overwriteTxt) => onCaptionChange({ overwriteTxt })} copy={guidanceCopy} guidance={{ description: t("fieldHelp_overwriteTxtInputMode"), defaultValue: defaults.caption.overwriteTxt ? t("fieldEnabled") : t("fieldDisabled") }} />
     <div className="form-grid">
       <FormField id="caption-threshold-mode" label={t("thresholdMode")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_thresholdMode"), defaultValue: t("thresholdModelDefault") }}>

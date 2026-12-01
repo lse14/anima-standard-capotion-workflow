@@ -4,6 +4,7 @@ import { FormField, type FieldGuidance, type FieldGuidanceCopy } from "./FormFie
 export type ResourceSelectableResource = {
   available: boolean;
   compatibility: { status: string };
+  kind?: string;
 };
 
 type ResourcePickerResource = ResourceSelectableResource & {
@@ -18,9 +19,14 @@ type ResourcePickerResource = ResourceSelectableResource & {
   officialModelId?: string;
 };
 
-export const resourceSelectable = (resource: ResourceSelectableResource | undefined): boolean => Boolean(
-  resource?.available && !["incompatible", "unavailable"].includes(resource.compatibility.status),
-);
+export const resourceSelectable = (resource: ResourceSelectableResource | undefined): boolean => {
+  if (!resource) return false;
+  // Taggers stay selectable so the user can choose PixAI, an uninstalled
+  // local model, or switch back to the E621 default. Other resources still
+  // require an installed compatible package.
+  if (resource.kind === "tagging-model") return true;
+  return resource.available && !["incompatible", "unavailable"].includes(resource.compatibility.status);
+};
 
 const manualTaggerInstall = {
   "caption-danbooru-cl-tagger-v2-00": {
@@ -30,6 +36,10 @@ const manualTaggerInstall = {
   "caption-danbooru-wd-eva02-large-v3": {
     directory: "resource-library/tagging-models/caption-danbooru-wd-eva02-large-v3/",
     files: ["model.onnx", "selected_tags.csv"],
+  },
+  "caption-pixai-tagger-v1": {
+    directory: "resource-library/tagging-models/caption-pixai-tagger-v1/",
+    files: ["model.onnx", "vocabulary.json or config.json"],
   },
 } as const;
 

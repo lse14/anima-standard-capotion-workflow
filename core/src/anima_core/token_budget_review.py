@@ -17,6 +17,7 @@ import uuid
 from anima_caption_format import normalize_annotation
 from anima_caption_format.normalizer import CaptionDisplayPolicy, FIELDS
 
+from .artist_prompt import known_artist_handle
 from .classify_overlay import ClassifyJsonError, parse_annotation_json
 from .contracts import NL_MOSS_CAPTION_PRESETS, NL_STANDARD_CAPTION_PRESETS, canonical_json, job_config_supports_token_budget
 from .db import StateDatabase
@@ -831,6 +832,15 @@ class TokenBudgetReviewService:
             except PathSafetyError as exc:
                 raise TokenBudgetReviewError("Token Budget rewrite image path is invalid") from exc
             try:
+                raw_artist = current.get("artist", "")
+                injection = nl.get("artistInjection") if isinstance(nl, dict) else None
+                known_artist = None
+                if isinstance(injection, dict) and injection.get("enabled") is True:
+                    known_artist = known_artist_handle(
+                        artist_field=raw_artist if isinstance(raw_artist, str) else "",
+                        relative_image_path=str(row["relative_image_path"]),
+                        artist_root_name=Path(str(job["dataset_root"])).name,
+                    )
                 item = build_short_rewrite_item(
                     sample_id=sample_id, lease_id=f"review-rewrite-{sample_id}-{expected_versions[str(sample_id)]}",
                     relative_image_path=str(row["relative_image_path"]), caption_preset=preset,
@@ -844,6 +854,7 @@ class TokenBudgetReviewService:
                         ocr=ocr,
                     ),
                     current_nl=str(current["nl"]),
+                    known_artist=known_artist,
                 )
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise TokenBudgetReviewError("Token Budget rewrite request is invalid") from exc

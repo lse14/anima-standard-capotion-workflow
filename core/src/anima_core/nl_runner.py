@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Protocol
 
+from .artist_prompt import known_artist_handle
 from .classify_overlay import ClassifyJsonError, parse_annotation_json
 from .contracts import (
     CURRENT_JOB_CONFIG_SCHEMA_VERSION,
@@ -65,6 +66,7 @@ def build_short_rewrite_item(
     json_context: str | None,
     ocr_context: dict[str, object] | None,
     current_nl: str,
+    known_artist: str | None = None,
 ) -> dict[str, object]:
     """Build one v4 rewrite request without allowing dynamic text into instructions."""
     maximum_context_bytes = DEFAULT_POLICY["maxJsonContextBytes"]
@@ -141,7 +143,14 @@ def build_short_rewrite_item(
         ).encode("utf-8")
         if len(combined_context) > maximum_context_bytes:
             raise ValueError("short rewrite JSON context is invalid")
-    return {
+    if known_artist is not None and (
+        not isinstance(known_artist, str)
+        or not known_artist.startswith("@")
+        or any(character in known_artist for character in "\r\n\x00")
+        or len(known_artist.encode("utf-8")) > 2_048
+    ):
+        raise ValueError("short rewrite known artist is invalid")
+    item = {
         "schemaVersion": 1,
         "sampleId": sample_id,
         "leaseId": lease_id,
@@ -154,6 +163,9 @@ def build_short_rewrite_item(
         "jsonContext": untrusted_context,
         "ocrContext": ocr_context,
     }
+    if known_artist is not None:
+        item["knownArtist"] = known_artist
+    return item
 
 
 def nl_http_attempt_budget(candidate_count: int) -> int:
@@ -550,6 +562,16 @@ class NlRunner:
                     amount=1,
                 )
             item["ocrContext"] = ocr_context
+        injection = nl.get("artistInjection")
+        if isinstance(injection, dict) and injection.get("enabled") is True:
+            raw_artist = projection.get("artist", "")
+            handle = known_artist_handle(
+                artist_field=raw_artist if isinstance(raw_artist, str) else "",
+                relative_image_path=str(row["relative_image_path"]),
+                artist_root_name=dataset_root.name,
+            )
+            if handle is not None:
+                item["knownArtist"] = handle
         return item
 
     def run(self) -> str:

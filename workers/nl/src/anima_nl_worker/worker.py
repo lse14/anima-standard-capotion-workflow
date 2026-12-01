@@ -15,7 +15,13 @@ import httpx
 
 from .images import NlImageError, encode_image_data_url
 from .protocol import NlHelloV1, NlWorkItemV1, parse_hello, process_issue, process_result
-from .prompt_resources import compose_moss_prompt, compose_v4_prompt, load_moss_fragments, load_v4_fragments
+from .prompt_resources import (
+    compose_moss_prompt,
+    compose_v4_prompt,
+    known_artist_prompt_prefix,
+    load_moss_fragments,
+    load_v4_fragments,
+)
 from .validation import (
     NL_IMAGE_NOT_RECEIVED,
     NlValidationError,
@@ -111,6 +117,22 @@ class NlWorker:
     def cancel(self) -> None:
         self.cancelled = True
 
+    def _user_content(self, item: NlWorkItemV1, content: object) -> object:
+        prefix = known_artist_prompt_prefix(item.knownArtist)
+        if not prefix:
+            return content
+        if isinstance(content, str):
+            return prefix + content
+        if isinstance(content, list):
+            cloned = [dict(part) for part in content]
+            for part in cloned:
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    part["text"] = prefix + str(part["text"])
+                    return cloned
+            cloned.insert(0, {"type": "text", "text": prefix.rstrip("\n")})
+            return cloned
+        return content
+
     def _messages(self, item: NlWorkItemV1) -> list[dict[str, object]]:
         assert self.hello is not None
         if self.hello.promptVersion == MOSS_PROMPT_VERSION:
@@ -130,7 +152,7 @@ class NlWorker:
             content: list[dict[str, object]] = [{"type": "text", "text": "MOSS_NL_CONTEXT_JSON:\n" + context}]
             if item.imagePath is not None:
                 content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(item.imagePath)}})
-            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}]
+            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": self._user_content(item, content)}]
         if self.hello.promptVersion == "nl-default-prompt-v4":
             if item.captionPreset is None or item.lengthTier is None or item.userSupplement is None:
                 raise NlWorkerError("nl_protocol_violation", "NL v4 work item routing fields are missing")
@@ -149,7 +171,7 @@ class NlWorker:
             content: list[dict[str, object]] = [{"type": "text", "text": "NL_CONTEXT_JSON:\n" + context}]
             if item.imagePath is not None:
                 content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(item.imagePath)}})
-            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}]
+            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": self._user_content(item, content)}]
         system_prompt = self.hello.systemPrompt
         if self.hello.promptVersion == "nl-default-prompt-v3":
             system_prompt = (
@@ -165,7 +187,7 @@ class NlWorker:
             content: list[dict[str, object]] = [{"type": "text", "text": "OCR_CONTEXT_JSON:\n" + context}]
             if item.imagePath is not None:
                 content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(item.imagePath)}})
-            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}]
+            return [{"role": "system", "content": system_prompt}, {"role": "user", "content": self._user_content(item, content)}]
         if self.hello.responseProtocol == "nl-count-v2":
             system_prompt = (
                 PROTOCOL_PROMPT_V2
@@ -177,7 +199,8 @@ class NlWorker:
             content.append({"type": "text", "text": item.jsonContext})
         if item.imagePath is not None:
             content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(item.imagePath)}})
-        return [{"role": "system", "content": system_prompt}, {"role": "user", "content": content if item.imagePath is not None else item.jsonContext}]
+        user_content = content if item.imagePath is not None else item.jsonContext
+        return [{"role": "system", "content": system_prompt}, {"role": "user", "content": self._user_content(item, user_content)}]
 
     async def _take_attempt(self) -> bool:
         assert self._attempt_lock is not None

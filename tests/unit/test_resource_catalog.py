@@ -420,6 +420,7 @@ class ResourceCatalogTests(unittest.TestCase):
             {
                 "caption-danbooru-cl-tagger-v2-00",
                 "caption-danbooru-wd-eva02-large-v3",
+                "caption-pixai-tagger-v1",
                 "danbooru-classify-20260727-v1",
             },
             set(placeholders),

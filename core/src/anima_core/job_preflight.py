@@ -51,12 +51,15 @@ from .path_safety import (
     windows_key,
 )
 from .resource_catalog import (
+    DANBOORU_TAGGER_SOURCE_URLS,
     ResourceCatalog,
     ResourceCatalogError,
     ResourceCatalogSnapshot,
     ResourceKind,
     ResourcePackage,
+    danbooru_resource_install_message,
     default_resource_library_root,
+    is_pixai_tagger,
     verify_tagger_dictionary_compatibility,
 )
 from .resource_catalog_validation import OCR_MODEL_RESOURCE_ID
@@ -363,7 +366,12 @@ class JobPreparationService:
             active: bool,
         ) -> ResourcePackage:
             resource_id = self._resource_id(section, defaults[default_key], name)
-            package = snapshot.package(kind, resource_id, verify_hashes=active)
+            try:
+                package = snapshot.package(kind, resource_id, verify_hashes=active)
+            except ResourceCatalogError as exc:
+                if kind == "tagging-model" and resource_id in DANBOORU_TAGGER_SOURCE_URLS:
+                    raise JobPreflightError(danbooru_resource_install_message(kind, resource_id)) from exc
+                raise
             frozen_path = section.get("resourceManifestRelativePath")
             frozen_fingerprint = section.get("resourceFingerprint")
             if freeze or (frozen_path is None and frozen_fingerprint is None):
@@ -409,10 +417,17 @@ class JobPreparationService:
             config.classify["wikiDataSourceId"] = classify.metadata["wikiDataSourceId"]
             config.classify["dictionaryEntryCount"] = classify.metadata["dictionaryEntryCount"]
             config.classify["resourceProfile"] = classify.profile
+        pixai = is_pixai_tagger(caption)
         if config.caption.get("enabled") is True:
             caption.verify_files(verify_hashes=True)
+        if config.classify.get("enabled") is True or (config.caption.get("enabled") is True and not pixai):
             classify.verify_files(verify_hashes=True)
             verify_tagger_dictionary_compatibility(caption, classify)
+        if pixai and config.replace.get("enabled") is True:
+            raise JobPreflightError(
+                "replace must be disabled for the PixAI tagger; "
+                "e621 replacement tables are not applied to PixAI tags"
+            )
         if job_config_supports_ocr(config.schemaVersion) and config.ocr.get("enabled") is True:
             resource_id = config.ocr.get("resourceId")
             if resource_id != OCR_MODEL_RESOURCE_ID:

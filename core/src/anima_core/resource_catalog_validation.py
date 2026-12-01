@@ -41,6 +41,7 @@ KIND_LAYOUT: dict[ResourceKind, tuple[str, str, str, frozenset[str]]] = {
 V2_TAGGING_LAYOUTS: dict[str, frozenset[str]] = {
     "cl-tagger-v2-onnx-v1": frozenset({"model", "modelData", "metadata", "vocabulary", "thresholds"}),
     "wd-eva02-large-tagger-v3-onnx-v1": frozenset({"model", "selectedTags", "preprocess", "thresholds"}),
+    "pixai-tagger-v1-onnx-v1": frozenset({"model", "vocabulary", "preprocess", "thresholds"}),
 }
 V2_CLASSIFICATION_LAYOUTS: dict[str, frozenset[str]] = {
     "danbooru-classification-index-v1": frozenset({"dictionary", "countRules", "countDatabase"}),
@@ -146,8 +147,9 @@ def _distribution(value: object, *, allow_unverified_license: bool = False) -> d
     }
 
 
-def _category_list(value: object, field: str, *, lowercase: bool) -> list[str]:
-    if not isinstance(value, list) or not 1 <= len(value) <= 64:
+def _category_list(value: object, field: str, *, lowercase: bool, allow_empty: bool = False) -> list[str]:
+    minimum = 0 if allow_empty else 1
+    if not isinstance(value, list) or not minimum <= len(value) <= 64:
         raise ResourceCatalogError(f"{field} must be a bounded non-empty array")
     result = [_text(item, field) for item in value]
     if lowercase and any(not CATEGORY_ID.fullmatch(item) for item in result):
@@ -211,7 +213,9 @@ def _metadata(
         adjustable = _category_list(
             value["adjustableCategories"], "metadata.adjustableCategories", lowercase=True,
         )
-        excluded = _category_list(value["excludedCategories"], "metadata.excludedCategories", lowercase=True)
+        excluded = _category_list(
+            value["excludedCategories"], "metadata.excludedCategories", lowercase=True, allow_empty=True,
+        )
         normalized_model = [item.lower() for item in model_categories]
         if len(set(normalized_model)) != len(normalized_model):
             raise ResourceCatalogError("metadata.modelCategories must be unique ignoring case")

@@ -25,6 +25,7 @@ from anima_caption_worker.image import (
     cl_image_to_tensor,
     image_to_tensor,
     load_image_rgb,
+    pixai_image_to_tensor,
     resize_for_model,
     wd_image_to_tensor,
 )
@@ -47,7 +48,12 @@ from anima_caption_worker.model import (
     CaptionPrediction,
     CaptionSessionError,
     ClTaggerAdapter,
+    PIXAI_DEFAULT_THRESHOLDS,
+    PIXAI_PREPROCESS,
+    PIXAI_RUNTIME_FORMAT,
+    PixaiTaggerAdapter,
     WdTaggerAdapter,
+    create_tagger_adapter,
     _select_predictions,
     resolve_thresholds,
 )
@@ -301,6 +307,70 @@ class CaptionProcessingTests(unittest.TestCase):
                         manifest_metadata,
                         session_factory=lambda _: _AdapterSession(probabilities, [1, 3, 448, 448]),
                     )
+
+    def test_pixai_adapter_is_selectable_and_keeps_one_rating(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        names = ["solo", "hatsune_miku", "vocaloid", "rating_q", "rating_e"]
+        split = (("general", 1), ("character", 1), ("copyright", 1), ("rating", 2))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = {
+                "model": root / "model.onnx",
+                "vocabulary": root / "vocabulary.json",
+                "preprocess": root / "preprocess.json",
+                "thresholds": root / "thresholds.json",
+            }
+            paths["model"].write_bytes(b"pixai")
+            paths["vocabulary"].write_text(json.dumps({
+                "tags": names,
+                "tagsSplit": [[name, count] for name, count in split],
+            }), encoding="utf-8")
+            paths["preprocess"].write_text(json.dumps(PIXAI_PREPROCESS), encoding="utf-8")
+            thresholds = {name: PIXAI_DEFAULT_THRESHOLDS[name] for name, _count in split}
+            paths["thresholds"].write_text(json.dumps(thresholds), encoding="utf-8")
+            manifest = {
+                "tagCount": len(names),
+                "modelCategories": [name for name, _count in split],
+                "adjustableCategories": [name for name, _count in split],
+                "excludedCategories": [],
+            }
+            logits = np.asarray([[2.0, -2.0, 1.0, 0.5, 3.0]], dtype=np.float32)
+            with (
+                mock.patch("anima_caption_worker.model.PIXAI_TAG_COUNT", len(names)),
+                mock.patch("anima_caption_worker.model.PIXAI_TAGS_SPLIT", split),
+            ):
+                adapter = PixaiTaggerAdapter(
+                    paths,
+                    manifest,
+                    session_factory=lambda _: _AdapterSession(logits, [None, 3, 1008, 1008]),
+                )
+                self.assertEqual(PIXAI_RUNTIME_FORMAT, "pixai-tagger-v1-onnx-v1")
+                self.assertEqual(("general", "character", "copyright", "rating"), adapter.metadata.adjustable_categories)
+                predictions = adapter.predict(object(), thresholds)
+                self.assertEqual(["rating_e", "solo", "vocaloid"], [item.raw_tag for item in predictions])
+                self.assertNotIn("rating_q", [item.raw_tag for item in predictions])
+                selected = create_tagger_adapter(
+                    mock.Mock(
+                        runtime_format=PIXAI_RUNTIME_FORMAT,
+                        profile="danbooru",
+                        entrypoints=paths,
+                        metadata=manifest,
+                    ),
+                    session_factory=lambda _: _AdapterSession(logits, [None, 3, 1008, 1008]),
+                )
+                self.assertIsInstance(selected, PixaiTaggerAdapter)
+                with self.assertRaises(CaptionMetadataError):
+                    create_tagger_adapter(
+                        mock.Mock(runtime_format=PIXAI_RUNTIME_FORMAT, profile="e621", entrypoints=paths, metadata=manifest),
+                        session_factory=lambda _: _AdapterSession(logits, [None, 3, 1008, 1008]),
+                    )
+        wide = Image.new("RGB", (2, 1), "white")
+        tensor = pixai_image_to_tensor(wide, 4)
+        self.assertEqual((1, 3, 4, 4), tensor.shape)
+        self.assertAlmostEqual(-1.0, float(tensor[0, 0, 0, 0]))
+        self.assertAlmostEqual(1.0, float(tensor[0, 0, 1, 0]))
 
     def test_shared_prediction_selection_is_score_stable_and_exactly_deduplicated(self) -> None:
         metadata = CaptionMetadata(

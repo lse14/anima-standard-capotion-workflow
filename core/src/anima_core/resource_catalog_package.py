@@ -320,7 +320,7 @@ class ResourcePackage:
             expected_kind, value["metadata"], schema_version=schema_version, runtime_format=runtime_format,
         )
         if schema_version == 2 and expected_kind == "tagging-model":
-            vocabulary_role = "vocabulary" if runtime_format == "cl-tagger-v2-onnx-v1" else "selectedTags"
+            vocabulary_role = "selectedTags" if runtime_format == "wd-eva02-large-tagger-v3-onnx-v1" else "vocabulary"
             vocabulary_file = files[entrypoints[vocabulary_role]]
             if metadata["vocabularyFingerprint"] != vocabulary_file.sha256:
                 raise ResourceCatalogError("vocabularyFingerprint must match the vocabulary entrypoint SHA-256")

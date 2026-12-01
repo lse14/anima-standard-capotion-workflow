@@ -23,7 +23,7 @@ import { PrecheckStep } from "./components/steps/PrecheckStep";
 import { ReplaceStep } from "./components/steps/ReplaceStep";
 import { SetupStep } from "./components/steps/SetupStep";
 import { TokenBudgetStep } from "./components/steps/TokenBudgetStep";
-import { applyResourceCatalogDefaults, newDraft, patchDraftSection, replaceDraftValue, type Draft, type DraftSectionKey } from "./draft";
+import { E621_TAGGER_RESOURCE_ID, applyResourceCatalogDefaults, isPixaiTagger, newDraft, patchDraftSection, replaceDraftValue, type Draft, type DraftSectionKey } from "./draft";
 import {
   applyAnnotationPreset, createAnnotationPreset, loadAnnotationPresets, loadDraftState, saveAnnotationPresets, saveDraftState,
   type AnnotationPreset,
@@ -209,15 +209,34 @@ export function App() {
     const resource = resourceCatalog?.resources.find((item) => item.resourceId === resourceId);
     if (!resourceSelectable(resource)) return;
     invalidatePreflight();
-    setDraft((current) => replaceDraftValue(current, "caption", {
+    setDraft((current) => {
+      let next = replaceDraftValue(current, "caption", {
         enabled: current.caption.enabled,
         thresholdMode: "model_default",
         overwriteTxt: current.caption.overwriteTxt,
         inputTxtMode: current.caption.inputTxtMode,
         taggerFallbackOnMissingTxt: current.caption.taggerFallbackOnMissingTxt,
         resourceId,
-      }));
+      });
+      if (isPixaiTagger(resource)) {
+        next = patchDraftSection(next, "replace", { enabled: false });
+        const classifyResource = resourceCatalog?.resources.find((item) =>
+          item.kind === "classification-index" && item.resourceId === current.classify.resourceId,
+        );
+        if (classifyResource?.profile !== "danbooru") {
+          next = patchDraftSection(next, "classify", { enabled: false });
+        }
+      } else if (resource.resourceId === E621_TAGGER_RESOURCE_ID) {
+        next = patchDraftSection(next, "replace", { enabled: true });
+        next = patchDraftSection(next, "classify", { enabled: true });
+      }
+      return next;
+    });
   };
+  useEffect(() => {
+    if (!isPixaiTagger(selectedTagger) || !draft.replace.enabled) return;
+    setDraft((current) => current.replace.enabled ? patchDraftSection(current, "replace", { enabled: false }) : current);
+  }, [draft.replace.enabled, selectedTagger]);
   const updateCategoryThreshold = (category: string, value: string) => {
     invalidatePreflight();
     setDraft((current) => patchDraftSection(current, "caption", {
@@ -674,9 +693,14 @@ export function App() {
       : []),
     ...(draft.tokenBudget.enabled ? [tokenizerResource] : []),
   ];
-  const resourceProblems = requiredResources.filter((item) => !(
-    item?.available && !["incompatible", "unavailable"].includes(item.compatibility.status)
-  ));
+  const resourceProblems = requiredResources.filter((item) => {
+    if (!item?.available) return true;
+    // PixAI can be installed while the catalog still compares it with the E621
+    // classification default. That mismatch is enforced at preflight, not by
+    // hiding the tagger the user selected.
+    if (item.kind === "tagging-model") return false;
+    return ["incompatible", "unavailable"].includes(item.compatibility.status);
+  });
   const resourceProblemNames = resourceProblems.map((item) => item?.displayName[language] || item?.officialModelId || item?.resourceId || copy.resourceUnavailable);
   const classificationPathReady = draft.classify.indexMode === "bundled" || Boolean(draft.classify.customResourcePath?.trim());
   const profileResourcesReady = Boolean(resourceCatalog) && resourceProblems.length === 0 && classificationPathReady;
@@ -949,6 +973,7 @@ export function App() {
     batchRecommended={deviceRecommendation?.moduleBatchSize.classify}
     batchReason={deviceRecommendation?.reasons.classify}
     onBatchSizeChange={(value) => updateModuleBatchSize("classify", value)}
+    pixaiClassifyHint={isPixaiTagger(selectedTagger) && resourceFor("classification-index", draft.classify.resourceId)?.profile !== "danbooru"}
   /> : currentStep.id === "replace" ? <ReplaceStep
     draft={draft}
     taskLocked={configurationLocked}
@@ -984,6 +1009,7 @@ export function App() {
     batchRecommended={deviceRecommendation?.moduleBatchSize.replace}
     batchReason={deviceRecommendation?.reasons.replace}
     onBatchSizeChange={(value) => updateModuleBatchSize("replace", value)}
+    replacementLocked={isPixaiTagger(selectedTagger)}
   /> : currentStep.id === "ocr" ? <OcrStep
     draft={draft}
     defaults={draftDefaults}

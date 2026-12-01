@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
-from .image import cl_image_to_tensor, image_to_tensor, wd_image_to_tensor
+from .image import cl_image_to_tensor, image_to_tensor, pixai_image_to_tensor, wd_image_to_tensor
 from .resource import WorkerCaptionResource
 
 
@@ -35,6 +35,35 @@ WD_PREPROCESS = {
     "interpolation": "bicubic",
     "channelOrder": "BGR",
     "valueRange": [0, 255],
+}
+PIXAI_RUNTIME_FORMAT = "pixai-tagger-v1-onnx-v1"
+PIXAI_TAG_COUNT = 30_877
+PIXAI_TAGS_SPLIT = (
+    ("general", 15_043),
+    ("character", 8_308),
+    ("copyright", 2_460),
+    ("style", 4_917),
+    ("meta", 145),
+    ("rating", 4),
+)
+PIXAI_DEFAULT_THRESHOLDS = {
+    "general": 0.17,
+    "character": 0.27,
+    "style": 0.15,
+    "copyright": 0.24,
+    "meta": 0.17,
+    "rating": 0.41,
+}
+PIXAI_PREPROCESS = {
+    "inputSize": [1008, 1008],
+    "layout": "NCHW",
+    "resizeMode": "fit_pad",
+    "padValue": 0,
+    "interpolation": "bilinear",
+    "normalizeMean": [0.5, 0.5, 0.5],
+    "normalizeStd": [0.5, 0.5, 0.5],
+    "valueRange": [0, 1],
+    "applySigmoid": True,
 }
 
 
@@ -505,6 +534,58 @@ def load_wd_metadata(paths: dict[str, Path], manifest_metadata: dict[str, object
     )
 
 
+def _pixai_categories() -> tuple[tuple[str, int], ...]:
+    return tuple(PIXAI_TAGS_SPLIT)
+
+
+def load_pixai_metadata(paths: dict[str, Path], manifest_metadata: dict[str, object]) -> CaptionMetadata:
+    split = _pixai_categories()
+    if sum(count for _, count in split) != PIXAI_TAG_COUNT:
+        raise CaptionMetadataError("PixAI tag split does not match the frozen tag count")
+    adjustable = frozenset(name for name, _count in split)
+    if not adjustable <= set(PIXAI_DEFAULT_THRESHOLDS):
+        raise CaptionMetadataError("PixAI default thresholds do not cover the frozen categories")
+    _manifest_categories(
+        manifest_metadata,
+        tag_count=PIXAI_TAG_COUNT,
+        model_categories=adjustable,
+        adjustable=adjustable,
+        excluded=frozenset(),
+    )
+    vocabulary = _load_json(paths["vocabulary"], "vocabulary.json")
+    if not isinstance(vocabulary, dict) or set(vocabulary) != {"tags", "tagsSplit"}:
+        raise CaptionMetadataError("vocabulary.json fields are incomplete")
+    names = _indexed_tag_names(vocabulary["tags"], PIXAI_TAG_COUNT)
+    raw_split = vocabulary["tagsSplit"]
+    expected_split = [[name, count] for name, count in split]
+    if raw_split != expected_split:
+        raise CaptionMetadataError("vocabulary.json tagsSplit does not match PixAI v1.0")
+    categories: list[str] = []
+    for name, count in split:
+        categories.extend([name] * count)
+    if len(categories) != len(names):
+        raise CaptionMetadataError("PixAI category expansion does not match the vocabulary")
+    preprocess = _load_json(paths["preprocess"], "preprocess.json")
+    if preprocess != PIXAI_PREPROCESS:
+        raise CaptionMetadataError("preprocess.json does not match the PixAI v1.0 pipeline")
+    thresholds = _load_thresholds(paths["thresholds"], adjustable)
+    expected_thresholds = {name: PIXAI_DEFAULT_THRESHOLDS[name] for name, _count in split}
+    if thresholds != expected_thresholds:
+        raise CaptionMetadataError("PixAI v1.0 model defaults do not match the recommended category thresholds")
+    return CaptionMetadata(
+        names,
+        tuple(categories),
+        thresholds,
+        (0.5, 0.5, 0.5),
+        (0.5, 0.5, 0.5),
+        profile="danbooru",
+        adjustable_categories=tuple(name for name, _count in split),
+        excluded_categories=(),
+        input_width=1008,
+        input_height=1008,
+    )
+
+
 class TaggerAdapter(Protocol):
     metadata: CaptionMetadata
     provider: str
@@ -607,6 +688,38 @@ class WdTaggerAdapter:
         return _select_predictions(self.metadata, probabilities, thresholds, single_rating=False)
 
 
+class PixaiTaggerAdapter:
+    def __init__(
+        self,
+        paths: dict[str, Path],
+        manifest_metadata: dict[str, object],
+        *,
+        session_factory: SessionFactory | None = None,
+    ) -> None:
+        self.metadata = load_pixai_metadata(paths, manifest_metadata)
+        self.session, self.input_name, self.provider, self.gpu_fallback = _session_details(
+            paths["model"],
+            session_factory=session_factory,
+            expected_shape=(1, 3, self.metadata.input_height, self.metadata.input_width),
+            dynamic_batch=True,
+            runtime_name="PixAI v1.0",
+        )
+        self.session_loads = 1
+
+    def preprocess(self, image: object) -> object:
+        return pixai_image_to_tensor(image, self.metadata.input_width)
+
+    def predict(self, tensor: object, thresholds: dict[str, float]) -> tuple[CaptionPrediction, ...]:
+        probabilities = _model_probabilities(
+            self.session,
+            self.input_name,
+            tensor,
+            tag_count=len(self.metadata.tag_names),
+            apply_sigmoid=True,
+        )
+        return _select_predictions(self.metadata, probabilities, thresholds, single_rating=True)
+
+
 def create_tagger_adapter(
     resource: WorkerCaptionResource,
     *,
@@ -625,4 +738,6 @@ def create_tagger_adapter(
         return ClTaggerAdapter(resource.entrypoints, resource.metadata, session_factory=session_factory)
     if resource.runtime_format == "wd-eva02-large-tagger-v3-onnx-v1" and resource.profile == "danbooru":
         return WdTaggerAdapter(resource.entrypoints, resource.metadata, session_factory=session_factory)
+    if resource.runtime_format == PIXAI_RUNTIME_FORMAT and resource.profile == "danbooru":
+        return PixaiTaggerAdapter(resource.entrypoints, resource.metadata, session_factory=session_factory)
     raise CaptionMetadataError("caption resource has no compatible tagger adapter")

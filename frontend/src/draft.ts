@@ -93,6 +93,7 @@ export type NlDraft = {
   lengthSeed: string;
   apiProfileId: string;
   apiPolicy: NlApiPolicyDraft;
+  artistInjection?: { enabled: boolean };
 };
 
 export type TokenBudgetDraft = {
@@ -191,7 +192,7 @@ export function newDraft(): Draft {
     classify: { enabled: true, indexMode: "bundled", overwriteJson: false, overwriteCount: false, resourceId: "classify-e621-20260724-v1" },
     replace: { enabled: true, indexMode: "bundled", resourceId: "replace-e621-20260726-v2" },
     ocr: { enabled: false, device: "auto", llmMinConfidence: 0.5, forceReprocess: false, resourceId: "ocr-ppocrv5-server-paddle-v1" },
-    nl: { enabled: true, reuseOriginalNl: true, apiEnabled: true, useImage: true, useFullJson: false, systemPrompt: "", promptVersion: "nl-default-prompt-v4", captionPreset: "general", lengthDistribution: { short: 33, medium: 34, long: 33 }, lengthSeed: "anima-nl-length-v1", apiProfileId: "default", apiPolicy: { maxRequestsPerMinute: 60, backupEnabled: false } },
+    nl: { enabled: true, reuseOriginalNl: true, apiEnabled: true, useImage: true, useFullJson: false, systemPrompt: "", promptVersion: "nl-default-prompt-v4", captionPreset: "general", lengthDistribution: { short: 33, medium: 34, long: 33 }, lengthSeed: "anima-nl-length-v1", apiProfileId: "default", apiPolicy: { maxRequestsPerMinute: 60, backupEnabled: false }, artistInjection: { enabled: false } },
     countReview: { enabled: true, protocolVersion: "count-review-v1" },
     dropout: {
       enabled: false, policyVersion: "dataset-batch-policy-v1", seed: "anima-policy-default-v1",
@@ -222,9 +223,20 @@ export function patchDraftSection<K extends DraftSectionKey>(
   return { ...draft, [key]: { ...draft[key], ...patch } } as Draft;
 }
 
+export const E621_TAGGER_RESOURCE_ID = "caption-e621-eva02-large-full-v1";
+export const PIXAI_TAGGER_RESOURCE_ID = "caption-pixai-tagger-v1";
+export const PIXAI_TAGGER_RUNTIME = "pixai-tagger-v1-onnx-v1";
+
+export function isPixaiTagger(resource: { resourceId?: string; runtimeFormat?: string } | undefined): boolean {
+  return resource?.runtimeFormat === PIXAI_TAGGER_RUNTIME || resource?.resourceId === PIXAI_TAGGER_RESOURCE_ID;
+}
+
 export function applyResourceCatalogDefaults(draft: Draft, catalog: ResourceCatalogResponse): Draft {
   const defaults = catalog.defaults;
-  const configured = (kind: ResourceKind, resourceId: string | undefined) => typeof resourceId === "string" && catalog.resources.some((item) =>
+  const listed = (kind: ResourceKind, resourceId: string | undefined) => typeof resourceId === "string" && catalog.resources.some((item) =>
+    item.kind === kind && item.resourceId === resourceId,
+  );
+  const configured = (kind: ResourceKind, resourceId: string | undefined) => listed(kind, resourceId) && catalog.resources.some((item) =>
     item.kind === kind && item.resourceId === resourceId && item.available
     && !["incompatible", "unavailable"].includes(item.compatibility.status),
   );
@@ -233,7 +245,10 @@ export function applyResourceCatalogDefaults(draft: Draft, catalog: ResourceCata
     ...draft,
     caption: {
       ...draft.caption,
-      resourceId: configured("tagging-model", draft.caption.resourceId) ? draft.caption.resourceId : defaults.taggingModel,
+      // A listed tagger stays selected even when it is not installed yet or its
+      // vocabulary does not match the E621 classification default. Unknown ids
+      // still fall back to the E621 tagger.
+      resourceId: listed("tagging-model", draft.caption.resourceId) ? draft.caption.resourceId : defaults.taggingModel,
     },
     classify: {
       ...draft.classify,
