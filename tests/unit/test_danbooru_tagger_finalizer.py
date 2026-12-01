@@ -123,6 +123,38 @@ class DanbooruTaggerFinalizerTests(unittest.TestCase):
             for name, data in original.items():
                 self.assertEqual(data, (package_root / name).read_bytes())
 
+    def test_pixai_config_json_becomes_vocabulary_and_can_be_finalized(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            library = Path(temporary) / "resource-library"
+            library.mkdir()
+            spec = replace(
+                finalizer.SPECS["pixai"],
+                tag_count=3,
+                tags_split=(("general", 2), ("rating", 1)),
+                model_categories=("general", "rating"),
+                adjustable_categories=("general", "rating"),
+                generated_json={
+                    "preprocess.json": finalizer.SPECS["pixai"].generated_json["preprocess.json"],
+                    "thresholds.json": {"general": 0.17, "rating": 0.41},
+                },
+            )
+            package = library / "tagging-models" / spec.resource_id
+            package.mkdir(parents=True)
+            (package / "model.onnx").write_bytes(b"pixai-onnx")
+            (package / "config.json").write_text(json.dumps({
+                "tags": ["solo", "smile", "rating:g"],
+                "tags_split": [["general", 2], ["rating", 1]],
+                "unused": True,
+            }), encoding="utf-8")
+            result = finalizer._finalize_spec(library, spec)
+            self.assertEqual("created", result["status"])
+            self.assertFalse((package / "config.json").exists())
+            vocabulary = json.loads((package / "vocabulary.json").read_text(encoding="utf-8"))
+            self.assertEqual(["solo", "smile", "rating:g"], vocabulary["tags"])
+            self.assertEqual("pixai-tagger-v1-onnx-v1", json.loads((package / "resource.json").read_text(encoding="utf-8"))["runtimeFormat"])
+            again = finalizer._finalize_spec(library, spec)
+            self.assertEqual("already_valid", again["status"])
+
     def test_fixed_specs_match_the_uninstalled_catalog_placeholders(self) -> None:
         placeholders = {item["resourceId"]: item for item in RESOURCE_PLACEHOLDERS if item["kind"] == "tagging-model"}
         for spec in finalizer.SPECS.values():

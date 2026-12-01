@@ -33,15 +33,18 @@ export type ReplaceStepProps = {
   batchRecommended?: number;
   batchReason?: string;
   onBatchSizeChange: (value: number) => void;
+  replacementLocked?: boolean;
 };
 
 export function ReplaceStep({
   draft, taskLocked, language, resources, resourcesLoading, resourceError, invalidResourceCount,
   resourcePickerCopy, pathPickerCopy, replaceIndex, t, guidanceCopy, copy, onReplaceChange, onIndexModeChange, onRefreshResources,
-  batchSize, batchRecommended, batchReason, onBatchSizeChange,
+  batchSize, batchRecommended, batchReason, onBatchSizeChange, replacementLocked = false,
 }: ReplaceStepProps) {
+  const replaceLocked = taskLocked || replacementLocked;
   return <div className="option-stack" data-config-surface="replace">
-    <ToggleField id="replace-enabled" label={t("enableReplacement")} checked={draft.replace.enabled} disabled={taskLocked} onChange={(enabled) => onReplaceChange({ enabled })} copy={guidanceCopy} guidance={{ description: t("fieldHelp_enableReplacement"), defaultValue: draft.replace.enabled ? t("fieldEnabled") : t("fieldDisabled") }} />
+    <ToggleField id="replace-enabled" label={t("enableReplacement")} checked={replacementLocked ? false : draft.replace.enabled} disabled={replaceLocked} onChange={(enabled) => onReplaceChange({ enabled })} copy={guidanceCopy} guidance={{ description: replacementLocked ? t("pixaiReplaceLocked") : t("fieldHelp_enableReplacement"), defaultValue: draft.replace.enabled ? t("fieldEnabled") : t("fieldDisabled") }} />
+    {replacementLocked && <p className="hint" data-pixai-replace-lock>{t("pixaiReplaceLocked")}</p>}
     <ModuleBatchField id="replace-batch-size" label={t("batchSize")} value={batchSize} defaultValue={128} recommended={batchRecommended} recommendationReason={batchReason} minimum={1} maximum={500} disabled={taskLocked || !draft.replace.enabled} t={t} guidanceCopy={guidanceCopy} onChange={onBatchSizeChange} />
     <FormField id="replace-mode" label={copy.replaceMode} copy={guidanceCopy} guidance={{ description: t("fieldHelp_replaceMode"), defaultValue: copy.bundledIndex }}>
       <select id="replace-mode" disabled={taskLocked || !draft.replace.enabled} value={draft.replace.indexMode} onChange={(event) => onIndexModeChange(event.target.value as Draft["replace"]["indexMode"])}><option value="bundled">{copy.bundledIndex}</option><option value="custom">{copy.customIndex}</option></select>

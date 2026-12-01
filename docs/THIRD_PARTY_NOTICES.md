@@ -105,6 +105,8 @@ Danbooru 索引仅作为本地辅助碰撞检测证据，未作为该 CSV 的上
 | CLIP `ViT-L-14.pt` | OpenAI CDN SHA-256 `b8cca3fd41ae0c99ba7e8951adf17d267cdb84cd88be6f7c2e0eca1737a03836` | <https://openaipublic.azureedge.net/clip/models/b8cca3fd41ae0c99ba7e8951adf17d267cdb84cd88be6f7c2e0eca1737a03836/ViT-L-14.pt> | Direct upstream only; evidence remains incomplete |
 | PaddleOCR PP-OCRv5 Server | 固定模型归档由发布清单记录 | <https://www.paddleocr.ai/latest/en/version3.x/model_list.html> | User local-only archives; not mirrored |
 
+PixAI Tagger v1.0（`pixai-labs/pixai-tagger-v1.0`，Apache-2.0）不是默认 Caption 模型，源码和 Release 不包含其权重。用户自行准备本地 ONNX 与词表后再安装到 `resource-library/tagging-models/caption-pixai-tagger-v1/`。上游入口：<https://huggingface.co/pixai-labs/pixai-tagger-v1.0>。
+
 ## PaddleOCR 手动模型归档
 
 PaddleOCR 模型权重不包含在源码、缓存或项目 Release 中，也不会由

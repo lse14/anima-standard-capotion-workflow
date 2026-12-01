@@ -22,9 +22,12 @@ from .resource_catalog_validation import (
 DEFAULT_KEYS = frozenset(layout[1] for layout in KIND_LAYOUT.values())
 DEFAULT_KIND = {layout[1]: kind for kind, layout in KIND_LAYOUT.items()}
 _COMPATIBILITY_CACHE: set[tuple[str, str]] = set()
+PIXAI_TAGGER_RESOURCE_ID = "caption-pixai-tagger-v1"
+PIXAI_TAGGER_RUNTIME = "pixai-tagger-v1-onnx-v1"
 DANBOORU_TAGGER_SOURCE_URLS = {
     "caption-danbooru-cl-tagger-v2-00": "https://huggingface.co/cella110n/cl_tagger_v2/tree/main/v2_00",
     "caption-danbooru-wd-eva02-large-v3": "https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3",
+    PIXAI_TAGGER_RESOURCE_ID: "https://huggingface.co/pixai-labs/pixai-tagger-v1.0",
 }
 DANBOORU_CLASSIFICATION_FALLBACK_RESOURCE_ID = "classify-e621-20260724-v1"
 RESOURCE_PLACEHOLDERS: tuple[dict[str, object], ...] = (
@@ -72,6 +75,34 @@ RESOURCE_PLACEHOLDERS: tuple[dict[str, object], ...] = (
     },
     {
         "schemaVersion": 2,
+        "kind": "tagging-model",
+        "resourceId": PIXAI_TAGGER_RESOURCE_ID,
+        "resourceVersion": "pixai-labs/pixai-tagger-v1.0",
+        "profile": "danbooru",
+        "displayName": {"zh-CN": "PixAI Tagger v1.0", "en": "PixAI Tagger v1.0"},
+        "description": {
+            "zh-CN": "可选通用 Tagger。使用 PixAI v1.0 的 Danbooru 词表；需本地 ONNX，不替换 E621 默认模型。",
+            "en": "Optional general tagger. Uses the PixAI v1.0 Danbooru vocabulary from a local ONNX export and does not replace the E621 default.",
+        },
+        "runtimeFormat": PIXAI_TAGGER_RUNTIME,
+        "distribution": {
+            "mode": "local-only",
+            "sourceUrl": "https://huggingface.co/pixai-labs/pixai-tagger-v1.0",
+            "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+        },
+        "adjustableCategories": ["general", "character", "copyright", "style", "meta", "rating"],
+        "excludedCategories": [],
+        "defaultThresholds": {
+            "general": 0.17,
+            "character": 0.27,
+            "style": 0.15,
+            "copyright": 0.24,
+            "meta": 0.17,
+            "rating": 0.41,
+        },
+    },
+    {
+        "schemaVersion": 2,
         "kind": "classification-index",
         "resourceId": "danbooru-classify-20260727-v1",
         "resourceVersion": "20260727-v1",
@@ -93,8 +124,26 @@ RESOURCE_PLACEHOLDERS: tuple[dict[str, object], ...] = (
 )
 
 
+def is_pixai_tagger(package: object) -> bool:
+    return (
+        getattr(package, "kind", None) == "tagging-model"
+        and getattr(package, "runtime_format", None) == PIXAI_TAGGER_RUNTIME
+    )
+
+
 def danbooru_resource_install_message(kind: ResourceKind, resource_id: str) -> str:
     """Actionable fatal text for a missing Danbooru resource; never implies fallback."""
+    if kind == "tagging-model" and resource_id == PIXAI_TAGGER_RESOURCE_ID:
+        return (
+            "manual_install_required: selected PixAI tagger "
+            f"{resource_id} is not installed in the top-level resource-library; "
+            "place a local ONNX export (NCHW 1x3x1008x1008 float32 logits) and "
+            "vocabulary.json or the official config.json in "
+            f"resource-library/tagging-models/{resource_id}/, then run "
+            "packaging/scripts/finalize_danbooru_tagger_resource.py --tagger pixai. "
+            f"Source: {DANBOORU_TAGGER_SOURCE_URLS[resource_id]}. "
+            "Automatic download, the E621 tagger, and E621 replacement tables are not used."
+        )
     if kind == "tagging-model":
         source = DANBOORU_TAGGER_SOURCE_URLS.get(resource_id)
         source_text = f" from {source}" if source is not None else " from its official source"
@@ -359,6 +408,11 @@ def verify_tagger_dictionary_compatibility(
 ) -> None:
     if tagging_model.kind != "tagging-model" or classification_index.kind != "classification-index":
         raise ResourceCatalogError("tagging compatibility requires a tagging model and classification index")
+    if is_pixai_tagger(tagging_model) and classification_index.profile != tagging_model.profile:
+        raise ResourceCatalogError(
+            "PixAI tags require a Danbooru classification index for this vocabulary; "
+            "the e621 index is not a fallback"
+        )
     if tagging_model.profile != classification_index.profile:
         if (
             tagging_model.profile == "danbooru"

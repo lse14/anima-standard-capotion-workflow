@@ -180,6 +180,12 @@
           "additionalProperties": false
         },
         "lengthSeed": {"type": "string", "minLength": 1, "maxLength": 256},
+        "artistInjection": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {"enabled": {"type": "boolean"}},
+          "additionalProperties": false
+        },
         "apiProfileId": {"type": "string", "minLength": 1, "maxLength": 128},
         "apiPolicy": {"$ref": "#/$defs/nlApiPolicy"}
       },

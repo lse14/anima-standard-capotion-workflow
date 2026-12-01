@@ -150,6 +150,27 @@ def _build_v2_install(root: Path, runtime_format: str) -> tuple[str, str, dict[s
         source_url = "https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3"
         license_url = "https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/blob/main/LICENSE"
         tag_count = 10_861
+    if runtime_format == "pixai-tagger-v1-onnx-v1":
+        resource_id = "caption-pixai-tagger-v1"
+        entrypoints = {
+            "model": "model.onnx",
+            "vocabulary": "vocabulary.json",
+            "preprocess": "preprocess.json",
+            "thresholds": "thresholds.json",
+        }
+        contents = {
+            "model.onnx": b"pixai-model",
+            "vocabulary.json": b'{"tags":[],"tagsSplit":[]}',
+            "preprocess.json": b'{"fixture":"pixai"}',
+            "thresholds.json": b'{"general":0.17}',
+        }
+        model_categories = ["general", "character", "copyright", "style", "meta", "rating"]
+        adjustable = list(model_categories)
+        excluded: list[str] = []
+        vocabulary_role = "vocabulary"
+        source_url = "https://huggingface.co/pixai-labs/pixai-tagger-v1.0"
+        license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+        tag_count = 30_877
     package = root / "tagging-models" / resource_id
     package.mkdir(parents=True)
     records: dict[str, dict[str, object]] = {}
@@ -243,6 +264,7 @@ class CaptionResourceTests(unittest.TestCase):
         for runtime_format in (
             "cl-tagger-v2-onnx-v1",
             "wd-eva02-large-tagger-v3-onnx-v1",
+            "pixai-tagger-v1-onnx-v1",
         ):
             with self.subTest(runtime_format=runtime_format), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -253,11 +275,12 @@ class CaptionResourceTests(unittest.TestCase):
                 self.assertEqual(runtime_format, resource.runtime_format)
                 self.assertEqual(fingerprint, resource.fingerprint)
                 self.assertEqual(set(paths), set(resource.files))
-                self.assertEqual(set(resource.entrypoints), set(
-                    {"model", "modelData", "metadata", "vocabulary", "thresholds"}
-                    if runtime_format == "cl-tagger-v2-onnx-v1"
-                    else {"model", "selectedTags", "preprocess", "thresholds"}
-                ))
+                expected_roles = {
+                    "cl-tagger-v2-onnx-v1": {"model", "modelData", "metadata", "vocabulary", "thresholds"},
+                    "wd-eva02-large-tagger-v3-onnx-v1": {"model", "selectedTags", "preprocess", "thresholds"},
+                    "pixai-tagger-v1-onnx-v1": {"model", "vocabulary", "preprocess", "thresholds"},
+                }[runtime_format]
+                self.assertEqual(set(resource.entrypoints), expected_roles)
 
     def test_v2_vocabulary_fingerprint_and_hello_profile_are_enforced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -15,6 +15,22 @@
 
 Danbooru 代码边界已保留，但首发安装范围是 E621；不会在缺少正式 Danbooru 资源时回退到 E621。
 
+## 通用 Tagger 与 PixAI
+
+默认 Caption 模型仍是 E621 `caption-e621-eva02-large-full-v1`（general 0.6、character 0.65、species 0.6、rating 0.65）。WebUI 的标注模型列表里可以改选其他后端，再选回 E621 即恢复 Anima 默认。这个选择写在任务配置的 `caption.resourceId` 里，刷新资源目录不会把它静默改回默认值。
+
+PixAI 是可选后端，资源 ID 为 `caption-pixai-tagger-v1`，运行时格式 `pixai-tagger-v1-onnx-v1`。它使用 `pixai-labs/pixai-tagger-v1.0` 的 30877 条 Danbooru 词表和 1008² 等比黑边预处理，默认阈值是 general 0.17、character 0.27、style 0.15、copyright 0.24、meta 0.17、rating 0.41。官方权重是 safetensors；Caption runtime 只接受本地 ONNX（NCHW `1x3x1008x1008` float32 logits）。把 `model.onnx` 和官方 `config.json` 或已抽出的 `vocabulary.json` 放到 `resource-library/tagging-models/caption-pixai-tagger-v1/` 后运行：
+
+```text
+python packaging/scripts/finalize_danbooru_tagger_resource.py --tagger pixai
+```
+
+在 WebUI 选择 PixAI 时，Replace 会关闭，E621 分类索引也不会套到这些标签上。需要分类时改用列出该词表指纹的 Danbooru 分类索引。切回 E621 Tagger 会重新打开 Classify 和 Replace。
+
+已知画师可以注入 VLM / NL 提示词正文。NL 步骤里的「注入已知 @画师」对应 `nl.artistInjection.enabled`，默认关闭。打开后，正文写入 `KNOWN_ARTIST:` 和 `@name`。名字只来自已有 JSON `artist`，或 `数字_名称` 目录；字段有内容但无法格式化时，不会改用目录猜一个名字。没有已知画师时不注入。
+
+已组装 `.runtime-build` 的维护者在修改 Caption、NL 或 Core Python 后，需要运行 `packaging/scripts/Sync-WorkerRuntimes.ps1 -Apply` 以及对应的 Core 同步脚本，重新生成 `criticalFilesSha256`。源码树本身不提交这些组装清单。
+
 ## 快速开始
 
 1. 从源码 ZIP 或 GitHub clone 获取项目。

@@ -112,6 +112,22 @@ def load_moss_fragments() -> dict[str, str]:
     raise PromptResourceError("MOSS NL prompt resources are unavailable")
 
 
+def known_artist_prompt_prefix(artist: str | None) -> str:
+    """Return the prompt-body prefix for a known `@artist` handle.
+
+    An empty result means the caller must not mention an artist. The prefix
+    never synthesizes a name.
+    """
+    if not isinstance(artist, str) or not artist.startswith("@") or any(character in artist for character in "\r\n\x00"):
+        return ""
+    return (
+        "KNOWN_ARTIST:\n"
+        f"{artist}\n"
+        "This artist handle is dataset metadata. Copy it exactly if the caption names an artist. "
+        "Do not invent, translate, or substitute a different artist name.\n\n"
+    )
+
+
 def compose_v4_prompt(
     *, fragments: dict[str, str], caption_preset: str, length_tier: str,
     primary_character_name: str | None, user_supplement: str,

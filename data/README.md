@@ -62,6 +62,10 @@ invalid, lore, meta, species
 该映射始终写入 `artist`，与 NL 的 `Character` 预设无关。Policy 在新任务中默认
 关闭；其目录 artist 子开关默认开启，画师丢弃率默认 `0`。
 
+NL 步骤可以另外打开「注入已知 @画师」（`nl.artistInjection.enabled`，默认关闭）。
+打开后，VLM 提示词正文写入已知 `@画师`：优先使用已有 JSON `artist`，否则使用
+上述 `数字_名称` 目录。不会编造画师名。
+
 ## 隐私
 
 不要把真实数据集放入本仓库。`data/` 除本说明外已被 `.gitignore` 排除；任务

@@ -29,14 +29,16 @@ export type ClassifyStepProps = {
   batchRecommended?: number;
   batchReason?: string;
   onBatchSizeChange: (value: number) => void;
+  pixaiClassifyHint?: boolean;
 };
 
 export function ClassifyStep({
   draft, taskLocked, rebuild, classifyEnabled, classificationResourceActive, language, resources,
   resourcesLoading, resourceError, invalidResourceCount, resourcePickerCopy, pathPickerCopy, t, guidanceCopy, copy, onClassifyChange, onRefreshResources,
-  batchSize, batchRecommended, batchReason, onBatchSizeChange,
+  batchSize, batchRecommended, batchReason, onBatchSizeChange, pixaiClassifyHint = false,
 }: ClassifyStepProps) {
   return <div className="option-stack" data-config-surface="classify">
+    {pixaiClassifyHint && <p className="hint" data-pixai-classify-hint>{t("pixaiClassifyHint")}</p>}
     <ToggleField id="classify-enabled" label={t("enableClassify")} checked={classifyEnabled} disabled={taskLocked} onChange={(enabled) => onClassifyChange({ enabled })} copy={guidanceCopy} guidance={{ description: t("fieldHelp_enableClassify"), defaultValue: classifyEnabled ? t("fieldEnabled") : t("fieldDisabled") }} />
     <ModuleBatchField id="classify-batch-size" label={t("batchSize")} value={batchSize} defaultValue={128} recommended={batchRecommended} recommendationReason={batchReason} minimum={1} maximum={500} disabled={taskLocked || !classifyEnabled} t={t} guidanceCopy={guidanceCopy} onChange={onBatchSizeChange} />
     <div className="segmented-control" role="group" aria-label={copy.classificationIndex}>

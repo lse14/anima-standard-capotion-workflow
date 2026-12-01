@@ -186,6 +186,38 @@ def wd_image_to_tensor(image):
     return np.ascontiguousarray(bgr[None, ...], dtype=np.float32)
 
 
+def pixai_image_to_tensor(image, size: int = 1008):
+    """Fit the image inside a square and pad with black, matching PixAI v1.0.
+
+    The official processor scales by the minimum side ratio, truncates the
+    resized size toward zero, pads with 0, then normalizes with mean and std 0.5.
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError as exc:
+        raise CaptionImageDecodeError("PixAI preprocessing dependencies are unavailable") from exc
+    if type(size) is not int or size < 1:
+        raise CaptionImageDecodeError("PixAI input size is invalid")
+    if image.mode != "RGB" or image.width < 1 or image.height < 1:
+        raise CaptionImageDecodeError("decoded image must be a non-empty RGB image")
+    prepared = image
+    if image.height != size or image.width != size:
+        scale = min(size / image.height, size / image.width)
+        new_height = int(image.height * scale)
+        new_width = int(image.width * scale)
+        if new_height < 1 or new_width < 1:
+            raise CaptionImageDecodeError("PixAI resize produced an empty image")
+        resized = image.resize((new_width, new_height), Image.Resampling.BILINEAR)
+        prepared = Image.new("RGB", (size, size), (0, 0, 0))
+        left = (size - new_width) // 2
+        top = (size - new_height) // 2
+        prepared.paste(resized, (left, top))
+    pixels = np.asarray(prepared, dtype=np.float32) / np.float32(255.0)
+    normalized = (pixels - np.float32(0.5)) / np.float32(0.5)
+    return np.ascontiguousarray(np.transpose(normalized, (2, 0, 1))[None, ...], dtype=np.float32)
+
+
 def load_model_input(
     dataset_root: Path,
     item: dict[str, object],

@@ -138,7 +138,7 @@ function isDraft(value: unknown): value is Draft {
     || !integerOrFloatInRange(ocr.llmMinConfidence, 0, 1) || typeof ocr.forceReprocess !== "boolean" || !nonEmptyString(ocr.resourceId)) return false;
 
   const nl = value.nl;
-  if (!record(nl) || !exactKeys(nl, ["enabled", "reuseOriginalNl", "apiEnabled", "useImage", "useFullJson", "systemPrompt", "promptVersion", "captionPreset", "lengthDistribution", "lengthSeed", "apiProfileId", "apiPolicy"])) return false;
+  if (!record(nl) || !exactKeys(nl, ["enabled", "reuseOriginalNl", "apiEnabled", "useImage", "useFullJson", "systemPrompt", "promptVersion", "captionPreset", "lengthDistribution", "lengthSeed", "apiProfileId", "apiPolicy"], ["artistInjection"])) return false;
   if (typeof nl.enabled !== "boolean" || typeof nl.reuseOriginalNl !== "boolean" || typeof nl.apiEnabled !== "boolean"
     || typeof nl.useImage !== "boolean" || typeof nl.useFullJson !== "boolean" || typeof nl.systemPrompt !== "string"
     || typeof nl.promptVersion !== "string" || !["general", "style", "character", "moss-general", "moss-style", "moss-character"].includes(String(nl.captionPreset))
@@ -150,6 +150,10 @@ function isDraft(value: unknown): value is Draft {
   if ((policy.maxRequestsPerMinute !== "unlimited" && !integerInRange(policy.maxRequestsPerMinute, 1, 100_000))
     || typeof policy.backupEnabled !== "boolean"
     || (hasOwn(policy, "maxHttpAttempts") && !integerInRange(policy.maxHttpAttempts, 1, 1_000_000))) return false;
+  if (hasOwn(nl, "artistInjection")) {
+    const injection = nl.artistInjection;
+    if (!record(injection) || !exactKeys(injection, ["enabled"]) || typeof injection.enabled !== "boolean") return false;
+  }
 
   const countReview = value.countReview;
   if (!record(countReview) || !exactKeys(countReview, ["enabled", "protocolVersion"]) || typeof countReview.enabled !== "boolean" || typeof countReview.protocolVersion !== "string") return false;

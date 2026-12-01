@@ -13,7 +13,15 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "core" / "src"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "workers" / "caption" / "src"))
 
+from anima_caption_worker.model import (
+    PIXAI_DEFAULT_THRESHOLDS,
+    PIXAI_PREPROCESS,
+    PIXAI_RUNTIME_FORMAT,
+    PIXAI_TAG_COUNT,
+    PIXAI_TAGS_SPLIT,
+)
 from anima_core.contracts import canonical_json
 from anima_core.path_safety import sha256_file
 from anima_core.resource_catalog import ResourcePackage
@@ -52,6 +60,7 @@ class TaggerSpec:
     license_url: str
     display_name: dict[str, str]
     description: dict[str, str]
+    tags_split: tuple[tuple[str, int], ...] = ()
 
     @property
     def runtime_files(self) -> tuple[str, ...]:
@@ -114,6 +123,36 @@ SPECS = {
             "zh-CN": "可选 Danbooru Tagger；由用户从官方仓库手动安装。",
             "en": "Optional Danbooru tagger, manually installed from the official repository.",
         },
+    ),
+    "pixai": TaggerSpec(
+        key="pixai",
+        resource_id="caption-pixai-tagger-v1",
+        resource_version="pixai-labs/pixai-tagger-v1.0",
+        runtime_format=PIXAI_RUNTIME_FORMAT,
+        raw_files=("model.onnx", "vocabulary.json"),
+        entrypoints={
+            "model": "model.onnx",
+            "vocabulary": "vocabulary.json",
+            "preprocess": "preprocess.json",
+            "thresholds": "thresholds.json",
+        },
+        vocabulary_file="vocabulary.json",
+        tag_count=PIXAI_TAG_COUNT,
+        model_categories=tuple(name for name, _count in PIXAI_TAGS_SPLIT),
+        adjustable_categories=tuple(name for name, _count in PIXAI_TAGS_SPLIT),
+        excluded_categories=(),
+        generated_json={
+            "preprocess.json": PIXAI_PREPROCESS,
+            "thresholds.json": dict(PIXAI_DEFAULT_THRESHOLDS),
+        },
+        source_url="https://huggingface.co/pixai-labs/pixai-tagger-v1.0",
+        license_url="https://www.apache.org/licenses/LICENSE-2.0",
+        display_name={"zh-CN": "PixAI Tagger v1.0", "en": "PixAI Tagger v1.0"},
+        description={
+            "zh-CN": "可选通用 Tagger。由用户从官方仓库准备本地 ONNX 与词表；不替换 E621 默认模型。",
+            "en": "Optional general tagger, installed locally from an ONNX export and vocabulary. It does not replace the E621 default.",
+        },
+        tags_split=tuple(PIXAI_TAGS_SPLIT),
     ),
 }
 
@@ -202,6 +241,55 @@ def _validate_wd_inputs(package_root: Path, spec: TaggerSpec) -> None:
         raise TaggerResourceFinalizationError("selected_tags.csv tag count or uniqueness is invalid")
 
 
+def pixai_vocabulary_document(config: object, spec: TaggerSpec) -> dict[str, object]:
+    if not isinstance(config, dict):
+        raise TaggerResourceFinalizationError("PixAI vocabulary source must be an object")
+    tags = config.get("tags")
+    split = config.get("tags_split")
+    if not isinstance(tags, list) or not isinstance(split, list):
+        raise TaggerResourceFinalizationError("PixAI tags or tags_split is invalid")
+    names = [_valid_tag(tag, "PixAI vocabulary") for tag in tags]
+    if len(names) != spec.tag_count or len(set(names)) != len(names):
+        raise TaggerResourceFinalizationError("PixAI vocabulary tag count or uniqueness is invalid")
+    expected = [[name, count] for name, count in spec.tags_split]
+    if any(type(count) is not int or count < 1 for name, count in expected):
+        raise TaggerResourceFinalizationError("PixAI tag split is invalid")
+    if split != expected or sum(count for _name, count in spec.tags_split) != spec.tag_count:
+        raise TaggerResourceFinalizationError("PixAI tags_split does not match the frozen v1.0 contract")
+    return {"tags": names, "tagsSplit": expected}
+
+
+def _validate_pixai_inputs(package_root: Path, spec: TaggerSpec) -> None:
+    vocabulary = _read_json(package_root / spec.vocabulary_file, spec.vocabulary_file)
+    if not isinstance(vocabulary, dict) or set(vocabulary) != {"tags", "tagsSplit"}:
+        raise TaggerResourceFinalizationError("vocabulary.json fields are incomplete")
+    pixai_vocabulary_document(
+        {"tags": vocabulary["tags"], "tags_split": vocabulary["tagsSplit"]},
+        spec,
+    )
+
+
+def _materialize_pixai_vocabulary(package_root: Path, spec: TaggerSpec) -> bool:
+    """Write vocabulary.json from config.json when the extracted file is absent.
+
+    Returns True when vocabulary.json was created and config.json should be
+    removed only after the rest of finalization succeeds.
+    """
+    vocabulary_path = package_root / "vocabulary.json"
+    config_path = package_root / "config.json"
+    if vocabulary_path.is_file():
+        if config_path.exists():
+            raise TaggerResourceFinalizationError(
+                "PixAI resource must contain vocabulary.json or config.json, not both"
+            )
+        return False
+    if not config_path.is_file():
+        raise TaggerResourceFinalizationError("PixAI vocabulary.json or config.json is required")
+    document = pixai_vocabulary_document(_read_json(config_path, "config.json"), spec)
+    _atomic_write(vocabulary_path, _json_bytes(document))
+    return True
+
+
 def _validate_raw_inputs(package_root: Path, spec: TaggerSpec) -> None:
     for name in spec.raw_files:
         path = package_root / name
@@ -209,8 +297,12 @@ def _validate_raw_inputs(package_root: Path, spec: TaggerSpec) -> None:
             raise TaggerResourceFinalizationError(f"required manual file is missing or empty: {name}")
     if spec.key == "cl":
         _validate_cl_inputs(package_root, spec)
-    else:
+    elif spec.key == "wd":
         _validate_wd_inputs(package_root, spec)
+    elif spec.key == "pixai":
+        _validate_pixai_inputs(package_root, spec)
+    else:
+        raise TaggerResourceFinalizationError(f"unsupported tagger: {spec.key}")
 
 
 def _record(path: Path) -> dict[str, object]:
@@ -320,10 +412,16 @@ def _finalize_spec(library_root: Path, spec: TaggerSpec) -> dict[str, object]:
         _require_entries(package_root, finalized)
         return _result(_load_finalized_package(root, package_root, spec), spec, "already_valid")
 
-    _require_entries(package_root, set(spec.raw_files))
-    _validate_raw_inputs(package_root, spec)
     created: list[Path] = []
+    config_backup: bytes | None = None
+    config_path = package_root / "config.json"
     try:
+        if spec.key == "pixai" and _materialize_pixai_vocabulary(package_root, spec):
+            created.append(package_root / "vocabulary.json")
+            config_backup = config_path.read_bytes()
+            config_path.unlink()
+        _require_entries(package_root, set(spec.raw_files))
+        _validate_raw_inputs(package_root, spec)
         for name, value in sorted(spec.generated_json.items()):
             path = package_root / name
             _atomic_write(path, _json_bytes(value))
@@ -341,6 +439,8 @@ def _finalize_spec(library_root: Path, spec: TaggerSpec) -> dict[str, object]:
                 raise TaggerResourceFinalizationError(
                     f"finalization failed and generated file cleanup failed: {path.name}"
                 ) from cleanup_error
+        if config_backup is not None and not config_path.exists():
+            config_path.write_bytes(config_backup)
         raise
 
 
@@ -348,7 +448,7 @@ def finalize_tagger_resource(library_root: Path, tagger: str) -> dict[str, objec
     try:
         spec = SPECS[tagger]
     except KeyError as exc:
-        raise TaggerResourceFinalizationError(f"unsupported Danbooru tagger: {tagger}") from exc
+        raise TaggerResourceFinalizationError(f"unsupported tagger: {tagger}") from exc
     return _finalize_spec(library_root, spec)
 
 
