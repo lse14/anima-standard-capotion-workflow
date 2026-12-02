@@ -16,7 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core" / "src"))
 sys.path.insert(0, str(ROOT / "packaging" / "scripts"))
 
-from anima_core.resource_catalog import ResourceCatalog, ResourceCatalogError, default_resource_library_root
+from anima_core.resource_catalog import (
+    PIXAI_TAGGER_RESOURCE_ID,
+    PIXAI_TAGGER_RUNTIME,
+    RESOURCE_PLACEHOLDERS,
+    ResourceCatalog,
+    ResourceCatalogError,
+    default_resource_library_root,
+)
 from copy_resource_library import assert_no_local_only_leaks, copy_distributable
 
 
@@ -781,7 +788,27 @@ class ResourceCatalogTests(unittest.TestCase):
             )
             self.skipTest("existing OCR resource is blocked by Windows ACL")
         self.assertEqual("368c31b8af0e96cc61239097688a457a050dfcc1205d054d4e631bd20529c9ca", fingerprints[OCR_RESOURCE_ID])
-        self.assertEqual(set(expected_existing) | {OCR_RESOURCE_ID}, set(fingerprints))
+        # Local-only Danbooru and PixAI taggers are optional installs. Their
+        # fingerprints follow the installed files, so they stay out of the
+        # pinned project catalog while still being legal library members.
+        optional_local_ids = {
+            str(definition["resourceId"])
+            for definition in RESOURCE_PLACEHOLDERS
+            if isinstance(definition.get("distribution"), dict)
+            and definition["distribution"].get("mode") == "local-only"
+        }
+        actual_ids = set(fingerprints)
+        required_ids = set(expected_existing) | {OCR_RESOURCE_ID}
+        self.assertEqual(set(), actual_ids - required_ids - optional_local_ids)
+        pixai = next(
+            (package for package in snapshot.packages if package.resource_id == PIXAI_TAGGER_RESOURCE_ID),
+            None,
+        )
+        if pixai is not None:
+            self.assertEqual(PIXAI_TAGGER_RUNTIME, pixai.runtime_format)
+            self.assertEqual("danbooru", pixai.profile)
+            self.assertEqual("local-only", pixai.distribution["mode"])
+            self.assertNotEqual(pixai.resource_id, snapshot.defaults["taggingModel"])
         self.assertEqual(3, snapshot.defaults_schema_version)
         self.assertEqual(
             {

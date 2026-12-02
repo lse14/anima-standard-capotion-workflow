@@ -36,6 +36,7 @@ from anima_core.resource_catalog import (
     ResourceCatalog,
     ResourceCatalogSnapshot,
     ResourcePackage,
+    danbooru_resource_install_message,
 )
 from anima_core.scheduler import BoundedScheduler
 from anima_core.worker_protocol import ProtocolEnvelopeV1
@@ -346,11 +347,15 @@ class DanbooruCoreWiringTests(unittest.TestCase):
                 root / "state.db",
                 resource_catalog=missing_tagger_catalog,  # type: ignore[arg-type]
             )
-            with self.assertRaisesRegex(
-                JobPreflightError,
-                "selected tagging-model is unavailable: caption-danbooru-cl-tagger-v2-00",
-            ):
+            with self.assertRaises(JobPreflightError) as raised:
                 service.preflight(config.to_dict())
+            self.assertEqual(
+                danbooru_resource_install_message(
+                    "tagging-model",
+                    "caption-danbooru-cl-tagger-v2-00",
+                ),
+                str(raised.exception),
+            )
             service.close()
 
     def test_classify_runner_uses_frozen_resource_identity_and_persists_evidence(self) -> None:

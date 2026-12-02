@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = ROOT / "tests" / "run_embedded_suite.py"
-WORKER_TEST_COUNT = 9
+WORKER_TEST_COUNT = 10
 
 
 def _load_runner():
@@ -58,6 +58,10 @@ class EmbeddedSuiteCommandTests(unittest.TestCase):
             [command.owner for command in self.runner.commands_for_level("fast", ocr_mode="gpu") if command.owner.startswith("ocr")],
         )
         self.assertEqual(("test_token_budget_worker.py",), self.runner.WORKER_TESTS["token-budget"])
+        self.assertEqual(
+            ("test_nl_worker.py", "test_nl_artist_injection.py"),
+            self.runner.WORKER_TESTS["nl"],
+        )
 
     def test_full_discovers_all_non_stress_core_suites_and_worker_suites(self) -> None:
         commands = self.runner.commands_for_level("full")
