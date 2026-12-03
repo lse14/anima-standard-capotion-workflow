@@ -3,10 +3,14 @@ import { FormField, ToggleField, type FieldGuidanceCopy } from "../FormField";
 import { ModuleBatchField } from "../ModuleBatchField";
 import type { Draft } from "../../draft";
 import type { UiLanguage } from "../../i18n";
-import type { ResourceCatalogResponse } from "../../api";
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
 type AppearanceGroup = "solo" | "nonSolo" | "unknown";
+type PolicyCapabilityStatus = "available" | "missing" | "invalid";
+type PolicyCapabilities = {
+  policy: { status: PolicyCapabilityStatus };
+  qualityStack: { status: PolicyCapabilityStatus };
+};
 
 export type PolicyStepProps = {
   draft: Pick<Draft, "dropout">;
@@ -21,7 +25,7 @@ export type PolicyStepProps = {
   t: Translate;
   guidanceCopy: FieldGuidanceCopy;
   copy: { qualityModel: string; qualityModelHelp: string };
-  capabilities?: ResourceCatalogResponse["capabilities"];
+  capabilities?: PolicyCapabilities;
   onDropoutChange: (patch: Partial<Draft["dropout"]>) => void;
   onArtistChange: (patch: Partial<Draft["dropout"]["artist"]>) => void;
   onQualityChange: (patch: Partial<Draft["dropout"]["quality"]>) => void;

@@ -24,6 +24,20 @@ def get_job_row(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row:
     return row
 
 
+def load_runtime_evidence(connection: sqlite3.Connection, job_id: str) -> dict[str, object]:
+    """Read one job's runtime evidence without coupling domain mixins."""
+    raw = get_job_row(connection, job_id)["runtime_evidence_json"]
+    if raw is None:
+        return {}
+    try:
+        value = json.loads(str(raw))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("runtime evidence is invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise ValueError("runtime evidence must be an object")
+    return value
+
+
 def validate_page_limit(value: int | None) -> int:
     if value is None:
         return DEFAULT_PAGE_SIZE

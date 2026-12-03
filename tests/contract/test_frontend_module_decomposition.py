@@ -71,7 +71,7 @@ class FrontendModuleDecompositionTests(unittest.TestCase):
             "ResourcePicker.tsx": ("ResourcePickerProps", "ResourcePicker", 'className="resource-picker"'),
             "WorkflowRail.tsx": ("WorkflowRailProps", "WorkflowRail", 'className="workflow-rail"'),
             "TaskMonitor.tsx": ("TaskMonitorProps", "TaskMonitor", 'className="task-monitor"'),
-            "IssuePanel.tsx": ("IssuePanelProps", "IssuePanel", 'className="issues-panel"'),
+            "IssuePanel.tsx": ("IssuePanelProps", "IssuePanel", 'className="issues-panel failure-issues"'),
         }
 
         for filename, (props_name, component_name, owner_marker) in expected.items():
@@ -89,6 +89,7 @@ class FrontendModuleDecompositionTests(unittest.TestCase):
         self.assertNotIn('className="workflow-rail"', app_source)
         self.assertNotIn('className="task-monitor"', app_source)
         self.assertNotIn('className="issues-panel"', app_source)
+        self.assertNotIn('className="issues-panel failure-issues"', app_source)
 
     def test_path_picker_owns_the_local_path_request(self) -> None:
         component_path = FRONTEND_SOURCE / "components" / "PathPicker.tsx"
