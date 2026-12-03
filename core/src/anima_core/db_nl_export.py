@@ -13,11 +13,48 @@ from .contracts import COUNT_REVIEW_SCHEMA_VERSIONS, utc_now
 from .db_primitives import (
     get_job_row,
     insert_count_observation_consistent,
+    load_runtime_evidence,
     repair_target_clause,
     validate_page_limit,
 )
 from .db_schema import MAX_PAGE_SIZE
 from .path_safety import sha256_file, ensure_within
+
+
+def archive_nl_for_sample_record(
+    database: "NlExportDatabaseMixin",
+    job_id: str,
+    sample_id: int,
+    *,
+    source: str,
+    text: str,
+    image_sha256: str | None = None,
+) -> int:
+    """Archive text using immutable sample and image identity from SQLite."""
+    row = database.connection.execute(
+        """SELECT j.dataset_root,j.dataset_root_key,s.relative_image_path,s.annotation_key,
+                  s.image_file_id,s.image_size,s.image_mtime_ns
+           FROM samples AS s JOIN jobs AS j ON j.job_id=s.job_id
+           WHERE s.job_id=? AND s.sample_id=?""", (job_id, sample_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"sample does not exist: {job_id}/{sample_id}")
+    image_path = ensure_within(
+        str(row["dataset_root"]),
+        str(row["dataset_root"]) + "/" + str(row["relative_image_path"]).replace("\\", "/"),
+    )
+    if not image_path.is_file():
+        raise ValueError("NL history image is unavailable")
+    actual_image_sha256 = sha256_file(image_path)
+    if image_sha256 is not None and image_sha256 != actual_image_sha256:
+        raise ValueError("NL history image identity does not match")
+    return database.record_nl_history(
+        dataset_root_key=str(row["dataset_root_key"]), dataset_root=str(row["dataset_root"]),
+        sample_identity=str(row["relative_image_path"]), relative_image_path=str(row["relative_image_path"]),
+        annotation_key=str(row["annotation_key"]), image_file_id=row["image_file_id"],
+        image_sha256=actual_image_sha256, source_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(), job_id=job_id, sample_id=sample_id,
+        source=source, text=text,
+    )
 
 
 class NlExportDatabaseMixin:
@@ -93,29 +130,8 @@ class NlExportDatabaseMixin:
         image_sha256: str | None = None,
     ) -> int:
         """Archive text using immutable sample and image identity from SQLite."""
-        row = self.connection.execute(
-            """SELECT j.dataset_root,j.dataset_root_key,s.relative_image_path,s.annotation_key,
-                      s.image_file_id,s.image_size,s.image_mtime_ns
-               FROM samples AS s JOIN jobs AS j ON j.job_id=s.job_id
-               WHERE s.job_id=? AND s.sample_id=?""", (job_id, sample_id),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"sample does not exist: {job_id}/{sample_id}")
-        image_path = ensure_within(
-            str(row["dataset_root"]),
-            str(row["dataset_root"]) + "/" + str(row["relative_image_path"]).replace("\\", "/"),
-        )
-        if not image_path.is_file():
-            raise ValueError("NL history image is unavailable")
-        actual_image_sha256 = sha256_file(image_path)
-        if image_sha256 is not None and image_sha256 != actual_image_sha256:
-            raise ValueError("NL history image identity does not match")
-        return self.record_nl_history(
-            dataset_root_key=str(row["dataset_root_key"]), dataset_root=str(row["dataset_root"]),
-            sample_identity=str(row["relative_image_path"]), relative_image_path=str(row["relative_image_path"]),
-            annotation_key=str(row["annotation_key"]), image_file_id=row["image_file_id"],
-            image_sha256=actual_image_sha256, source_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(), job_id=job_id, sample_id=sample_id,
-            source=source, text=text,
+        return archive_nl_for_sample_record(
+            self, job_id, sample_id, source=source, text=text, image_sha256=image_sha256,
         )
 
     def find_nl_history(
@@ -225,13 +241,13 @@ class NlExportDatabaseMixin:
 
     def get_nl_api_runtime_override(self, job_id: str) -> dict[str, object] | None:
         """Return a pending connection-only API revision, if one is queued."""
-        evidence = self.get_runtime_evidence(job_id)
+        evidence = load_runtime_evidence(self.connection, job_id)
         value = evidence.get("_nlApiOverride")
         return dict(value) if isinstance(value, dict) else None
 
     def get_nl_api_task_revision(self, job_id: str) -> int:
         """Return the last queued/applied task-local API revision counter."""
-        evidence = self.get_runtime_evidence(job_id)
+        evidence = load_runtime_evidence(self.connection, job_id)
         pending = evidence.get("_nlApiOverride")
         if isinstance(pending, dict) and type(pending.get("taskRevision")) is int:
             return int(pending["taskRevision"])
@@ -241,7 +257,7 @@ class NlExportDatabaseMixin:
     def set_nl_api_runtime_override(self, job_id: str, value: Mapping[str, object]) -> None:
         if not isinstance(value, Mapping):
             raise ValueError("NL API runtime override is invalid")
-        current = self.get_runtime_evidence(job_id)
+        current = load_runtime_evidence(self.connection, job_id)
         current["_nlApiOverride"] = dict(value)
         serialized = json.dumps(current, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(serialized.encode("utf-8")) > 262_144:
@@ -256,7 +272,7 @@ class NlExportDatabaseMixin:
         """Promote a hello-confirmed revision and remove its pending marker."""
         if not isinstance(value, Mapping):
             raise ValueError("NL API runtime is invalid")
-        current = self.get_runtime_evidence(job_id)
+        current = load_runtime_evidence(self.connection, job_id)
         pending = current.get("_nlApiOverride")
         if isinstance(pending, dict) and pending.get("runtime") == dict(value):
             current["_nlApiRuntime"] = dict(value)

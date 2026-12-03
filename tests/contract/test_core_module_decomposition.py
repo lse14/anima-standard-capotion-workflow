@@ -55,6 +55,12 @@ STATE_DATABASE_API = frozenset({
     "return_lease_to_pending", "return_module_leases", "return_unsubmitted_nl_request", "set_job_status",
     "set_module_diagnostic_count", "set_module_summary", "set_pinned", "set_runtime_evidence", "set_sample_state",
     "set_workspace_metadata", "settle_cancellation", "skip_disabled_caption_page",
+    "abandon_cancellation_work", "apply_nl_api_runtime_override", "archive_nl_for_sample",
+    "fail_unsettled_module_samples_page", "find_nl_history", "freeze_incremental_preservation",
+    "get_nl_api_runtime_override", "get_nl_api_task_revision", "list_nl_history",
+    "record_nl_format_outcome", "record_nl_history", "set_nl_api_runtime_override",
+    "skip_incremental_preserved_page", "skip_leased_sample_with_issue",
+    "update_repair_parent_baselines", "verified_nl_history_for_sample",
     "skip_failed_samples_for_export_page", "skip_leased_caption_sample", "stage_classify_prepared_artifact",
     "stage_export_artifacts", "stage_nl_response", "stage_prepared_artifact", "stage_repair_target_page",
     "cancel_future_pause", "pause_future_module", "restore_prepaused_module", "resume_paused_module",
@@ -64,6 +70,7 @@ STATE_DATABASE_API = frozenset({
 
 PIPELINE_SERVICE_API = frozenset({
     "_active_module_status", "_nl_credentials", "_ocr_binding_path", "_probe_ocr_gpu_runtime", "_recover_policy_prepared", "_recovery_target_status", "_resolve_ocr_runtime", "_run", "_run_active_module",
+    "mark_nl_api_runtime_applied", "pending_nl_api_credentials", "update_nl_api_config",
     "_run_module_with_restarts", "_selected_catalog_package", "_selected_classify_resource", "_selected_resource",
     "_spawn_transport", "_thread_main",
     "_spawn_ocr_transport", "_select_ocr_runtime", "_token_budget_export_gate", "_verify_source_fingerprints", "close", "confirm_count_review", "is_running", "pause", "pause_module", "recover_job",
@@ -85,8 +92,8 @@ RESOURCE_VALIDATION_FUNCTIONS = frozenset({
 
 API_REQUEST_MODELS = frozenset({
     "_AmountBody", "_ConfirmBody", "_CountReviewBatchBody", "_CountReviewBatchItem",
-    "_CountReviewDecisionBody", "_NlDiagnosticCredentialsBody", "_NlManualRetryBatchBody", "_NlManualRetryBody", "_NlManualWriteBody", "_NlModelDiscoveryBody",
-    "_NlPromptPresetBody", "_NlTestMessageBody", "_PinBody", "_PreflightBody", "_ProfileBody", "_SelectPathBody",
+    "_CountReviewDecisionBody", "_ExportRecommitBody", "_NlApiConfigBody", "_NlDiagnosticCredentialsBody", "_NlManualRetryBatchBody", "_NlManualRetryBody", "_NlManualWriteBody", "_NlModelDiscoveryBody",
+    "_NlPromptPresetBody", "_NlTestMessageBody", "_PinBody", "_PreflightBody", "_ProfileBody", "_ProfileCopyBody", "_SelectPathBody",
     "_SecretBody", "_ShutdownBody", "_TokenBudgetApplyBody", "_TokenBudgetRecountBody",
     "_TokenBudgetRewriteShortBody", "_WorkspaceBody",
 })
@@ -131,6 +138,8 @@ API_JOB_ROUTES = frozenset({
     ("POST", "/api/jobs/{job_id}/modules/{module_id}/resume"),
     ("POST", "/api/jobs/{job_id}/repair"),
     ("POST", "/api/jobs/{job_id}/recover"),
+    ("GET", "/api/jobs/{job_id}/export/recommit"),
+    ("POST", "/api/jobs/{job_id}/export/recommit"),
     ("POST", "/api/jobs/{job_id}/cancel"),
     ("PUT", "/api/jobs/{job_id}/pin"),
     ("POST", "/api/jobs/{job_id}/discard"),
@@ -150,9 +159,12 @@ API_NL_ROUTES = frozenset({
     ("POST", "/api/nl/diagnostics/test-message"),
     ("GET", "/api/nl/profiles"),
     ("PUT", "/api/nl/profiles/{profile_id}"),
+    ("POST", "/api/nl/profiles/{profile_id}/default"),
+    ("POST", "/api/nl/profiles/{profile_id}/copy"),
     ("DELETE", "/api/nl/profiles/{profile_id}"),
     ("PUT", "/api/nl/credentials/{reference}"),
     ("DELETE", "/api/nl/credentials/{reference}"),
+    ("PUT", "/api/jobs/{job_id}/nl/api-config"),
     ("POST", "/api/jobs/{job_id}/nl/pause"),
     ("POST", "/api/jobs/{job_id}/nl/resume"),
     ("POST", "/api/jobs/{job_id}/nl/api-budget"),

@@ -10,10 +10,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from pathlib import Path
 
+from .annotation_json import parse_annotation_json
 from .contracts import ProgressEvent, SampleIssue, pipeline_module_ids, utc_now
+from .db_nl_export import archive_nl_for_sample_record
 from .db_primitives import (
     get_job_row,
     increment_module_counts as increment_module_counts_primitive,
+    load_runtime_evidence,
     repair_target_clause,
     set_job_status as set_job_status_primitive,
     upsert_issue as upsert_issue_primitive,
@@ -308,7 +311,6 @@ class JobDatabaseMixin:
         # happens even when the NL module is disabled or the sample is
         # incrementally preserved, so Dropout/recovery never depends on the
         # short-lived job overlay. The archive operation is idempotent.
-        from .classify_overlay import parse_annotation_json
         for row in rows:
             if not int(row["in_processing_scope"]):
                 continue
@@ -320,8 +322,8 @@ class JobDatabaseMixin:
                 continue
             text = projection.get("nl") if isinstance(projection, dict) else None
             if isinstance(text, str) and text.strip():
-                self.archive_nl_for_sample(
-                    job_id, int(row["sample_id"]), source="original_json", text=text,
+                archive_nl_for_sample_record(
+                    self, job_id, int(row["sample_id"]), source="original_json", text=text,
                 )
         return counts
 
@@ -772,16 +774,7 @@ class JobDatabaseMixin:
             raise KeyError(f"job does not exist: {job_id}")
 
     def get_runtime_evidence(self, job_id: str) -> dict[str, object]:
-        raw = self.get_job(job_id)["runtime_evidence_json"]
-        if raw is None:
-            return {}
-        try:
-            value = json.loads(str(raw))
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ValueError("runtime evidence is invalid JSON") from exc
-        if not isinstance(value, dict):
-            raise ValueError("runtime evidence must be an object")
-        return value
+        return load_runtime_evidence(self.connection, job_id)
 
     def set_runtime_evidence(self, job_id: str, module_id: str, evidence: Mapping[str, object]) -> None:
         if module_id not in {"ocr", "dropout"} or not isinstance(evidence, Mapping):
