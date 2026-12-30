@@ -1,3 +1,5 @@
+import type { FileProgress } from "./taskProgress";
+
 export type PipelineModuleId = "caption" | "classify" | "replace" | "ocr" | "nl" | "count_review" | "dropout" | "token_budget" | "export";
 export type AnnotationProfile = "e621" | "danbooru";
 export type PathPickerPurpose = "source_dataset" | "output_dataset" | "replacement_csv" | "classification_resource_json";
@@ -45,6 +47,13 @@ export type DropoutRuntimeStatus = {
 };
 export type CreateJobRequest = { config: Record<string, unknown>; ocrExecution?: OcrExecutionRequest };
 
+export type { FileProgress };
+
+type NlRuntimeConnection = {
+  profileId?: string; revision: number; providerLabel: string; endpoint: string; model: string;
+  backupModel: string | null; jsonMode: string; credentialRef: string; policy: Record<string, unknown>; appliedAt: string;
+};
+
 export type JobSnapshot = {
   job: {
     jobId: string; status: string; currentModuleId?: string; lastEventId: number; apiBudgetExtra: number;
@@ -52,8 +61,17 @@ export type JobSnapshot = {
     apiBudgetRevision: number; pinned: boolean; configHash: string; manifestSchemaVersion: number;
     parentJobId: string | null; createdAt: string; startedAt: string | null; cancelRequestedAt: string | null; finishedAt: string | null;
     frozenConfig?: Record<string, unknown>;
-    apiRuntime?: { revision: number; providerLabel: string; endpoint: string; model: string; backupModel: string | null; jsonMode: string; credentialRef: string; policy: Record<string, unknown>; appliedAt: string } | null;
-    apiRuntimePending?: { revision: number; providerLabel: string; endpoint: string; model: string; backupModel: string | null; jsonMode: string; credentialRef: string; policy: Record<string, unknown>; appliedAt: string } | null;
+    datasetRoot?: string;
+    sampleCount?: number;
+    fileProgress?: FileProgress | null;
+    pausePending?: boolean;
+    submission?: { phase: "prepared" | "starting" }
+      | { phase: "checking" | "ready"; progress: PreflightProgress }
+      | null;
+    failureMessage?: string | null;
+    annotationRestoreState?: "available" | "missing" | "pending" | null;
+    apiRuntime?: NlRuntimeConnection | null;
+    apiRuntimePending?: NlRuntimeConnection | null;
     apiConfigRevision?: number;
   };
   moduleOrder: ReadonlyArray<PipelineModuleId>;
@@ -62,7 +80,7 @@ export type JobSnapshot = {
   captionDiagnostics: ReadonlyArray<{ code: string; severity: string; count: number }>;
   ocrDiagnostics: ReadonlyArray<{ code: string; severity: string; count: number }>;
   events: ReadonlyArray<{ event_id: number; module_id: string; status: string; completed: number; total: number; attempt: number; message: string | null }>;
-  issues: ReadonlyArray<{ issue_id: string; sample_id: number; relative_image_path?: string; module_id: string; code: string; severity: string; message: string; retriable: number; attempt: number; repair_start_module?: string; field_errors_json?: string }>;
+  issues: ReadonlyArray<{ issue_id: string; sample_id: number; relative_image_path?: string; resolved_at?: string | null; module_id: string; code: string; severity: string; message: string; retriable: number; attempt: number; repair_start_module?: string; field_errors_json?: string }>;
   exportSummary: null | { format: "json" | "flat_txt" | "both"; commitStatus: string; scanned: number; valid: number; invalid: number; exported: number; skipped: number; issueCount: number; issuesPageEndpoint: string; convertedSamples: number; conversions: Record<string, number>; unlabeled: number; unlabeledFolder: string | null };
   repairPreview: { eligibleTargetCount: number; estimatedApiRequests: number } | null;
   repairChildren: ReadonlyArray<{
@@ -75,6 +93,7 @@ export type JobSnapshot = {
   nextAfterEventId: number;
   nextIssueAfterSampleId: number;
   nextIssueAfterIssueId: string | null;
+  hasMoreIssues?: boolean;
   snapshotRequired: boolean;
 };
 
@@ -264,8 +283,8 @@ export type TokenBudgetProposal = {
   originalTokens: number;
   finalTokens: number;
   removed: Record<"quality" | "environment" | "tags" | "appearance", string[]>;
-  annotation: TokenBudgetAnnotation;
-  flatTextSha256: string;
+  annotation: TokenBudgetAnnotation | null;
+  flatTextSha256: string | null;
   maxTokens: number;
   resourceId: string;
   resourceFingerprint: string;
@@ -452,8 +471,36 @@ export function confirmWorkspace(jobId: string, confirmedRebuild: boolean): Prom
 export function startPipeline(jobId: string): Promise<{ jobId: string; started: boolean }> {
   return request(`/api/jobs/${encodeURIComponent(jobId)}/start`, { method: "POST" });
 }
-export function recoverJob(jobId: string): Promise<{ jobId: string; returnedLeases: number; committedPrepared: number; repeatedPrepared: number; pendingApiDecisions: number; started: boolean; status: string }> {
+export function recoverJob(jobId: string): Promise<{ jobId: string; returnedLeases: number; committedPrepared: number; repeatedPrepared: number; pendingApiDecisions: number; started: boolean; status: string; recoveryKind?: string }> {
   return request(`/api/jobs/${encodeURIComponent(jobId)}/recover`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
+}
+export type UnlabeledDraft = {
+  jobId: string; config: unknown; unlabeled: number; requiresSetup: boolean; setupSections: string[];
+  ocrExecution?: OcrExecutionRequest;
+};
+export type RecommitPreview = {
+  jobId: string; recoveryKind: string; journalSchemaVersion: number; journalState: string;
+  journalPhase: string | null; journalUpdatedAt: string;
+  stage: {
+    path: string; exists: boolean; type: string; fileCount: number; directoryCount: number; apparentBytes: number;
+    errorCount: number; skippedCount: number; truncated: boolean; exitCode: number;
+  };
+  dataset: { path: string; baselineMatches: boolean };
+  overlay: { path: string; artifactsValid: boolean; artifactCount: number };
+  rollback: { path: string; exists: boolean };
+  backup: { path: string; state: string; partialPath: string; partialExists: boolean; cleanupSafe: boolean };
+  inventoryFingerprint: string; safeToRecommit: boolean;
+};
+export function getUnlabeledDraft(jobId: string): Promise<UnlabeledDraft> {
+  return request(`/api/jobs/${encodeURIComponent(jobId)}/unlabeled-retry-draft`);
+}
+export function getRecommitPreview(jobId: string, signal: AbortSignal): Promise<RecommitPreview> {
+  return request(`/api/jobs/${encodeURIComponent(jobId)}/export/recommit`, { signal, cache: "no-store" });
+}
+export function confirmRecommit(jobId: string, inventoryFingerprint: string): Promise<{ jobId: string; status: string }> {
+  return request(`/api/jobs/${encodeURIComponent(jobId)}/export/recommit`, {
+    method: "POST", body: JSON.stringify({ confirmed: true, inventoryFingerprint }),
+  });
 }
 export function repairJob(jobId: string): Promise<{ jobId: string; parentJobId: string; targetCount: number; preparedTargetCount: number; estimatedApiRequests: number; started: boolean }> {
   return request(`/api/jobs/${encodeURIComponent(jobId)}/repair`, { method: "POST" });
@@ -477,6 +524,7 @@ export function listCountReview(
   filters: CountReviewFilters = {},
   afterSampleId = 0,
   limit = 50,
+  signal?: AbortSignal,
 ): Promise<CountReviewPage> {
   const query = new URLSearchParams({ afterSampleId: String(afterSampleId), limit: String(limit) });
   if (filters.status) query.set("status", filters.status);
@@ -484,7 +532,7 @@ export function listCountReview(
   if (filters.classifyCount) query.set("classifyCount", filters.classifyCount);
   if (filters.vlmCount) query.set("vlmCount", filters.vlmCount);
   if (filters.mismatchOnly) query.set("mismatchOnly", "true");
-  return request(`/api/jobs/${encodeURIComponent(jobId)}/count-review?${query.toString()}`);
+  return request(`/api/jobs/${encodeURIComponent(jobId)}/count-review?${query.toString()}`, { signal });
 }
 
 export function countReviewImageUrl(jobId: string, sampleId: number): string {

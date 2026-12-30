@@ -12,7 +12,7 @@ from .count import (
     decide_count,
     decide_danbooru_count,
 )
-from .dictionary import ClassifyDictionaryError, DanbooruDictionary, E621Dictionary
+from .dictionary import ClassifyDictionaryError, DanbooruDictionary, E621Dictionary, decode_entry
 from .parsing import ClassifyTextError, parse_tag_text
 from .protocol import ClassifyPayloadError, validate_hello_payload, validate_work_item
 from .resource import ClassifyResourceError, WorkerClassifyResource, load_classify_resource
@@ -58,6 +58,7 @@ class ClassifyWorker:
                 install_root,
                 str(hello["resourceManifestRelativePath"]),
                 str(hello["resourceFingerprint"]),
+                entry_decoder=decode_entry,
             )
             if resource.wiki_data_source_id != hello["wikiDataSourceId"]:
                 raise ClassifyResourceError("classification resource Wiki data source does not match hello")
@@ -88,6 +89,7 @@ class ClassifyWorker:
             if resource is not None:
                 resource.close()
             raise ClassifyWorkerInitializationError("classify_resource_invalid", str(exc)) from exc
+        resource.dictionary.clear()
         self.hello = hello
         self.resource = resource
         self.dictionary = dictionary

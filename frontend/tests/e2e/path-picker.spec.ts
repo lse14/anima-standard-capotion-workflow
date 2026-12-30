@@ -81,13 +81,18 @@ test.describe("native path picker", () => {
     await expect(picker.getByRole("alert")).toHaveText("Another path selector is open.");
   });
 
-  test("disables picker controls for an active task and keeps the 320px row in bounds", async ({ page, api }) => {
+  test("prevents path edits in active tasks and keeps the snapshot and draft picker within 320px", async ({ page, api }) => {
     setJobSnapshot(api, makeSnapshot({ status: "running", currentModuleId: "caption" }));
     await page.setViewportSize({ width: 320, height: 844 });
     await openApp(page, { jobId: DEFAULT_JOB_ID, language: "en" });
 
+    const snapshot = page.locator("[data-selected-dataset]");
+    await expect(snapshot.locator("#setup-source-dataset")).toBeDisabled();
+    await expect(snapshot.getByRole("button", { name: "Select path", exact: true })).toHaveCount(0);
+    expect(await snapshot.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await snapshot.getByRole("button", { name: "Return to draft" }).click();
     const picker = pathField(page, "setup-source-dataset");
-    await expect(picker.getByRole("button", { name: "Select path", exact: true })).toBeDisabled();
+    await expect(picker.getByRole("button", { name: "Select path", exact: true })).toBeEnabled();
     const geometry = await picker.evaluate((node) => {
       const rect = node.getBoundingClientRect();
       return { left: rect.left, right: rect.right, width: window.innerWidth };

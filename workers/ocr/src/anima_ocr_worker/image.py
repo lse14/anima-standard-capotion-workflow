@@ -4,6 +4,8 @@ import hashlib
 import math
 import os
 import stat
+import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +13,9 @@ from .protocol import OcrWorkItem
 
 
 MAX_PIXELS = 40_000_000
+# Two decoders can overlap small inputs. Only one may build large temporary buffers.
+SMALL_IMAGE_PIXELS = 4_000_000
+_LARGE_DECODE = threading.Lock()
 MAX_SIDE = 16_384
 MAX_HEADER_BYTES = 16 * 1024 * 1024
 FORMATS = {
@@ -232,6 +237,20 @@ def _jpeg_decoder_target(width: int, height: int, *, visible_width: int, visible
     raise OcrImageTooLargeError(visible_width, visible_height)
 
 
+def _decode_rgb(source, Image, ImageOps):
+    source.load()
+    transposed = ImageOps.exif_transpose(source)
+    transposed.load()
+    target = scaled_dimensions(*transposed.size)
+    if target != transposed.size:
+        transposed = transposed.resize(target, Image.Resampling.LANCZOS)
+    if transposed.mode == "RGB" and "transparency" not in transposed.info:
+        return transposed
+    rgba = transposed.convert("RGBA")
+    white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    return Image.alpha_composite(white, rgba).convert("RGB")
+
+
 def decode_and_verify(item: OcrWorkItem) -> DecodedImage:
     path = verify_source_fingerprint(item)
     suffix = path.suffix.lower()
@@ -268,15 +287,9 @@ def decode_and_verify(item: OcrWorkItem) -> DecodedImage:
                     source.draft("RGB", decoder_target)
                     if image_exceeds_limits(source.width, source.height):
                         raise OcrImageTooLargeError(header.visible_width, header.visible_height)
-                source.load()
-                transposed = ImageOps.exif_transpose(source)
-                transposed.load()
-                target_width, target_height = scaled_dimensions(transposed.width, transposed.height)
-                if (target_width, target_height) != (transposed.width, transposed.height):
-                    transposed = transposed.resize((target_width, target_height), Image.Resampling.LANCZOS)
-                rgba = transposed.convert("RGBA")
-                white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                rgb = Image.alpha_composite(white, rgba).convert("RGB")
+                with _LARGE_DECODE if source.width * source.height > SMALL_IMAGE_PIXELS else nullcontext():
+                    rgb = _decode_rgb(source, Image, ImageOps)
+                    del source
         with path.open("rb") as verification_stream:
             with Image.open(verification_stream) as verification:
                 verification.verify()

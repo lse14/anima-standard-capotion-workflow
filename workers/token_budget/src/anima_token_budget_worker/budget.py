@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
@@ -11,6 +12,7 @@ from anima_caption_format.normalizer import CaptionDisplayPolicy
 
 TRIMMABLE_FIELDS = ("quality", "environment", "tags", "appearance")
 TOKENIZER_BATCH_SIZE = 64
+TOKENIZER_BATCH_BYTES = 256 * 1024
 
 
 class TokenBudgetError(ValueError):
@@ -38,22 +40,51 @@ def normalized_annotation(annotation: object, caption_format: Mapping[str, objec
     return result.payload, policy
 
 
+def _windows(candidates: Iterable[tuple[int, bytes]]) -> Iterator[list[tuple[int, bytes]]]:
+    window: list[tuple[int, bytes]] = []
+    size = 0
+    for key, text in candidates:
+        if not isinstance(text, bytes):
+            raise TokenBudgetError("flattened caption must be UTF-8 bytes")
+        if window and (len(window) >= TOKENIZER_BATCH_SIZE or size + len(text) > TOKENIZER_BATCH_BYTES):
+            yield window
+            window = []
+            size = 0
+        # A single valid long caption may exceed the window. Count it alone without truncation.
+        window.append((key, text))
+        size += len(text)
+    if window:
+        yield window
+
+
 def tokenizer_count_many(tokenizer: object, texts: Sequence[bytes]) -> list[int]:
     counts: list[int] = []
-    for start in range(0, len(texts), TOKENIZER_BATCH_SIZE):
-        for text in texts[start:start + TOKENIZER_BATCH_SIZE]:
-            if not isinstance(text, bytes):
-                raise TokenBudgetError("flattened caption must be UTF-8 bytes")
-            try:
-                encoding = tokenizer.encode(text.decode("utf-8"), add_special_tokens=False)
-                ids = encoding.ids
-            except (AttributeError, TypeError, UnicodeError, ValueError) as exc:
-                raise TokenBudgetError("tokenizer failed to count a flattened caption") from exc
-            count = len(ids)
-            if type(count) is not int or count < 0:
-                raise TokenBudgetError("tokenizer returned an invalid token count")
-            counts.append(count)
+    batch = getattr(tokenizer, "encode_batch_fast", None)
+    for window in _windows(enumerate(texts)):
+        try:
+            decoded = [text.decode("utf-8") for _, text in window]
+            if callable(batch) and len(decoded) > 1:
+                encodings = batch(decoded, add_special_tokens=False)
+                if len(encodings) != len(decoded):
+                    raise ValueError("wrong number of tokenizer results")
+                counts.extend(len(encoded.ids) for encoded in encodings)
+            else:
+                counts.extend(len(tokenizer.encode(text, add_special_tokens=False).ids) for text in decoded)
+        except (AttributeError, TypeError, UnicodeError, ValueError) as exc:
+            raise TokenBudgetError("tokenizer failed to count a flattened caption") from exc
     return counts
+
+
+def _candidates(
+    current: dict[str, object], field: str, values: list[str], policy: CaptionDisplayPolicy,
+) -> Iterator[tuple[int, bytes]]:
+    # The full field has already failed. Retention order matters because counts are non-monotonic.
+    for keep in range(len(values) - 1, -1, -1):
+        try:
+            yield keep, serialize_flat_txt({**current, field: values[:keep]}, policy)
+        except FlatTextSerializationError:
+            # Dropping the last tag can leave nothing to serialize.
+            continue
 
 
 def _counts(count_many: Callable[[list[bytes]], Sequence[int]], texts: list[bytes]) -> list[int]:
@@ -78,29 +109,12 @@ def fit(
         return FitResult("within_budget", original, original, removed, current)
     for field in TRIMMABLE_FIELDS:
         values = list(current[field])
-        candidates: list[tuple[int, dict[str, object], bytes]] = []
-        for keep in range(len(values), -1, -1):
-            candidate = {**current, field: values[:keep]}
-            try:
-                candidates.append((keep, candidate, serialize_flat_txt(candidate, policy)))
-            except FlatTextSerializationError:
-                # Dropping the last remaining field can leave nothing to serialize.
-                # That keep is simply not a usable candidate; it must not abort a
-                # trim that a larger keep still satisfies.
-                continue
-            if keep == 0:
-                # keep=0 is the most aggressive trim; smaller keeps cannot exist.
-                break
-        if not candidates:
-            current = {**current, field: []}
-            removed[field] = values
-            continue
-        counts = _counts(count_many, [candidate[2] for candidate in candidates])
-        fitting = [(candidate, count) for candidate, count in zip(candidates, counts) if count <= max_tokens]
-        if fitting:
-            (keep, current, _), final = max(fitting, key=lambda value: value[0][0])
-            removed[field] = values[keep:]
-            return FitResult("trimmed", original, final, removed, current)
+        for window in _windows(_candidates(current, field, values, policy)):
+            counts = _counts(count_many, [text for _, text in window])
+            for (keep, _), count in zip(window, counts, strict=True):
+                if count <= max_tokens:
+                    removed[field] = values[keep:]
+                    return FitResult("trimmed", original, count, removed, {**current, field: values[:keep]})
         current = {**current, field: []}
         removed[field] = values
     try:

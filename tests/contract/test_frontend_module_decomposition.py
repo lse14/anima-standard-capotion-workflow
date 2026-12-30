@@ -64,6 +64,19 @@ class FrontendModuleDecompositionTests(unittest.TestCase):
         self.assertIn("export function useResourceCatalog", resource_hook_source)
         self.assertIn("export function useJobMonitor", monitor_hook_source)
 
+    def test_task_workflow_separates_requests_progress_and_layout(self) -> None:
+        app = (FRONTEND_SOURCE / "App.tsx").read_text(encoding="utf-8")
+        for hook in ("usePreflight", "useTaskActions"):
+            self.assertIn(f'from "./hooks/{hook}"', app)
+        for marker in ("confirmWorkspace(", "pollPreflight(", 'className="topbar"', 'className="step-panel"'):
+            self.assertNotIn(marker, app)
+        for component in ("WorkspaceHeader", "WorkflowStep", "DraftOverview"):
+            source = (FRONTEND_SOURCE / "components" / f"{component}.tsx").read_text(encoding="utf-8")
+            self.assertNotIn('from "../api"', source)
+        progress = (FRONTEND_SOURCE / "taskProgress.ts").read_text(encoding="utf-8")
+        for marker in ('from "react"', 'from "./api"', "document.", "window."):
+            self.assertNotIn(marker, progress)
+
     def test_shared_components_have_explicit_presentational_owners(self) -> None:
         app_source = (FRONTEND_SOURCE / "App.tsx").read_text(encoding="utf-8")
         components = FRONTEND_SOURCE / "components"
@@ -91,6 +104,17 @@ class FrontendModuleDecompositionTests(unittest.TestCase):
         self.assertNotIn('className="issues-panel"', app_source)
         self.assertNotIn('className="issues-panel failure-issues"', app_source)
 
+    def test_issue_view_owns_page_projection_and_repair_scope_without_network_calls(self) -> None:
+        path = FRONTEND_SOURCE / "issueView.ts"
+        self.assertTrue(path.is_file(), "issueView.ts")
+        source = path.read_text(encoding="utf-8")
+        app = (FRONTEND_SOURCE / "App.tsx").read_text(encoding="utf-8")
+        for marker in ("estimatedApiRequests", "eligibleTargetCount", "ocr_image_too_large", "item.resolved_at"):
+            self.assertIn(marker, source)
+            self.assertNotIn(marker, app)
+        for marker in ("fetch(", "localStorage", "window.", 'from "react"'):
+            self.assertNotIn(marker, source)
+
     def test_path_picker_owns_the_local_path_request(self) -> None:
         component_path = FRONTEND_SOURCE / "components" / "PathPicker.tsx"
         self.assertTrue(component_path.is_file(), "PathPicker.tsx")
@@ -107,6 +131,24 @@ class FrontendModuleDecompositionTests(unittest.TestCase):
             source = (FRONTEND_SOURCE / "components" / "steps" / filename).read_text(encoding="utf-8")
             self.assertNotIn('from "../../api"', source)
             self.assertNotIn("from '../../api'", source)
+
+    def test_module_configuration_keeps_batch_keys_and_annotation_rules_out_of_the_shell(self) -> None:
+        app = (FRONTEND_SOURCE / "App.tsx").read_text(encoding="utf-8")
+        forbidden = ("categoryThresholds", "onBatchSizeChange=", "onThresholdModeChange", "pixaiClassifyHint",
+                     "onIndexModeChange", "appearanceNl[", "count-review-batch-size", "freeVramBytes")
+        self.assertEqual([], [token for token in forbidden if token in app])
+        components = FRONTEND_SOURCE / "components"
+        fields = (FRONTEND_SOURCE / "stepFields.ts").read_text(encoding="utf-8")
+        annotations = (components / "AnnotationSteps.tsx").read_text(encoding="utf-8")
+        review = (components / "steps/CountReviewStep.tsx").read_text(encoding="utf-8")
+        batches = (components / "BatchRecommendation.tsx").read_text(encoding="utf-8")
+        self.assertIn("onBatchSizeChange", fields)
+        self.assertIn("pixaiClassifyHint", annotations)
+        self.assertIn("count-review-batch-size", review)
+        self.assertIn("freeVramBytes", batches)
+        for source in (fields, annotations, review, batches):
+            for marker in ("refreshSnapshot(", "fetch(", "localStorage", "JobMonitorState", "TaskActions"):
+                self.assertNotIn(marker, source)
 
     def test_pipeline_steps_are_presentational_and_not_rendered_in_app(self) -> None:
         app_source = (FRONTEND_SOURCE / "App.tsx").read_text(encoding="utf-8")

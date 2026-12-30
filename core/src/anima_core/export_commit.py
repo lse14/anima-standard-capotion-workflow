@@ -1,33 +1,50 @@
 """Core-owned directory commit for Export prepared artifacts."""
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO, Callable
 
-from .annotation_backup import verify_backup, write_backup
+from .annotation_backup import BackupScope, verify_backup, write_backup
 from .dataset_workspace import DatasetWorkspace
 from .commit_journal import (
     CommitJournal,
     CommitJournalError,
+    classify_export_recovery,
+    legacy_export_paths,
     CommitPhase,
     JournalState,
     load as load_journal,
     write as write_journal,
 )
+from .contracts import NL_MOSS_PROMPT_VERSION, sha256_json
 from .db import StateDatabase
+from .export_settlement import record_published_export
+from .locks import release_export_lock
+from .workspace_cleanup import remove_owned_tree
 from .db_primitives import repair_target_clause
-from .directory_commit import DirectoryCommitError, restore_rollback
+from .file_io import map_file_work
+from .directory_commit import DirectoryCommitError, SwitchIdentity, directory_id, restore_rollback
+from .file_progress import Report, counted, ignore_progress
+from .staging_targets import StagingTargets
 from .export_staging import StagingError, create_hardlink_staging, replace_business_annotation, replace_moss_sidecar, replace_ocr_sidecar, reveal_staging
 from .export_summary import UNLABELED_IMAGES_CODE, unlabeled_output_folder
-from .moss_sidecar import MossSidecarError, parse_moss_json
+from .moss_sidecar import MAX_MOSS_BYTES, MossSidecarError, parse_moss_json
 from .overlay import MOSS_ANNOTATIONS_DIRECTORY, OverlayLayout
-from .ocr_sidecar import OcrSidecarError, parse_ocr_sidecar
-from .path_safety import PathSafetyError, assert_no_reparse_tree, canonicalize, ensure_within, long_path, read_annotation_state, safe_relative_path, sha256_file, windows_paths_equal
+from .ocr_sidecar import OcrSidecarError, parse_ocr_sidecar, read_ocr_sidecar_bytes
+from .path_safety import (
+    PathSafetyError, assert_no_reparse_tree, canonicalize, ensure_within, long_path,
+    manifest_image_matches, read_annotation_state, safe_relative_path, same_file_identity,
+    sha256_file,
+)
 from .replace_overlay import ReplaceOverlayWriter
 from .replace_provenance import ReplaceProvenanceChange, apply_provenance_changes, provenance_database_path
 
@@ -38,6 +55,24 @@ STAGING_ENTRY_BYTES = 4096
 
 class ExportCommitError(RuntimeError):
     pass
+
+
+class ExportCommitStopped(ExportCommitError):
+    """A stop request won the race to enter the directory switch."""
+
+
+def _verified_artifact(source: Path, expected_digest: str) -> Callable[[BinaryIO], None]:
+    """Hash the actual stream written to the temporary file before publishing it."""
+    def write(target: BinaryIO) -> None:
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            while chunk := stream.read(64 * 1024):
+                target.write(chunk)
+                digest.update(chunk)
+        if digest.hexdigest() != expected_digest:
+            raise ExportCommitError("verified export artifact is missing or changed")
+
+    return write
 
 
 @dataclass(frozen=True)
@@ -66,38 +101,59 @@ def _advance_journal(
     return journal
 
 
+def export_settings(job: sqlite3.Row) -> tuple[str, bool, bool]:
+    """Use the same frozen export settings for normal commits and recovery."""
+    try:
+        config = json.loads(str(job["config_json"]))
+        if (not isinstance(config, dict) or config.get("schemaVersion") != 10
+                or job["config_schema_version"] != 10 or sha256_json(config) != job["config_hash"]):
+            raise ExportCommitError("frozen export configuration does not match the task")
+        format_value = config["export"]["format"]
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ExportCommitError("frozen export configuration is invalid") from exc
+    if not isinstance(format_value, str) or format_value not in {"json", "flat_txt", "both"}:
+        raise ExportCommitError("frozen export format is invalid")
+    ocr_config = config.get("ocr")
+    if ocr_config is None:
+        ocr_enabled = False
+    elif isinstance(ocr_config, dict) and isinstance(ocr_config.get("enabled"), bool):
+        ocr_enabled = ocr_config["enabled"]
+    else:
+        raise ExportCommitError("frozen OCR configuration is invalid")
+    nl_config = config.get("nl")
+    moss_enabled = (
+        isinstance(nl_config, dict)
+        and nl_config.get("enabled") is True
+        and nl_config.get("promptVersion") == NL_MOSS_PROMPT_VERSION
+    )
+    return format_value, ocr_enabled, moss_enabled
+
+
 class ExportCommitCoordinator:
     """Turns verified overlay artifacts into one recoverable directory switch."""
 
-    def __init__(self, database: StateDatabase, layout: OverlayLayout, *, job_id: str) -> None:
+    def __init__(
+        self, database: StateDatabase, layout: OverlayLayout, *, job_id: str, report: Report = ignore_progress,
+    ) -> None:
+        self.report = report
+        self._scoped_total: int | None = None
+        self._backup_total: int | None = None
+        self._exported_total: int | None = None
         self.database = database
         self.layout = layout
         self.job_id = job_id
 
-    def _configuration(self) -> tuple[str, Path, bool, bool]:
+    def _active_job(self) -> sqlite3.Row:
         job = self.database.get_job(self.job_id)
-        try:
-            config = json.loads(str(job["config_json"]))
-            format_value = config["export"]["format"]
-        except (KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise ExportCommitError("frozen export configuration is invalid") from exc
-        if format_value not in {"json", "flat_txt", "both"}:
-            raise ExportCommitError("frozen export format is invalid")
-        ocr_config = config.get("ocr")
-        if ocr_config is None:
-            ocr_enabled = False
-        elif isinstance(ocr_config, dict) and isinstance(ocr_config.get("enabled"), bool):
-            ocr_enabled = ocr_config["enabled"]
-        else:
-            raise ExportCommitError("frozen OCR configuration is invalid")
-        nl_config = config.get("nl")
-        moss_enabled = (
-            isinstance(nl_config, dict)
-            and nl_config.get("enabled") is True
-            and nl_config.get("promptVersion") == "nl-default-prompt-moss-v1"
-        )
+        if job["status"] in {"paused", "cancelling", "cancelled_recoverable"}:
+            raise ExportCommitStopped("export stopped before the directory switch")
         if job["status"] != "exporting" or job["current_module_id"] != "export":
             raise ExportCommitError("export commit is not active")
+        return job
+
+    def _configuration(self) -> tuple[str, Path, bool, bool]:
+        job = self._active_job()
+        format_value, ocr_enabled, moss_enabled = export_settings(job)
         return str(format_value), Path(str(job["dataset_root"])), ocr_enabled, moss_enabled
 
     @staticmethod
@@ -117,13 +173,24 @@ class ExportCommitCoordinator:
                     raise
                 time.sleep(0.5)
 
-    def _artifacts(self, format_value: str):
-        expected = self._expected_kinds(format_value)
+    def _artifact_pages(self):
         cursor: int | None = None
         while True:
             page = self.database.page_export_artifact_groups(self.job_id, after_sample_id=cursor, limit=500)
             if not page:
                 return
+            yield page
+            cursor = int(page[-1]["sample_id"])
+
+    def _replacement_keys(self):
+        for page in self._artifact_pages():
+            # Each sample can have a TXT and JSON row in the same page.
+            samples = {int(row["sample_id"]): str(row["annotation_key"]) for row in page}
+            yield from samples.values()
+
+    def _artifacts(self, format_value: str):
+        expected = self._expected_kinds(format_value)
+        for page in self._artifact_pages():
             grouped: dict[int, tuple[str, dict[str, tuple[str, str]]]] = {}
             for row in page:
                 sample_id = int(row["sample_id"])
@@ -137,22 +204,34 @@ class ExportCommitCoordinator:
                 if set(artifacts) != expected:
                     raise ExportCommitError(f"sample {sample_id} has incomplete verified export artifacts")
                 yield key, artifacts
-            cursor = int(page[-1]["sample_id"])
 
-    def _copy_to_staging(self, staging: Path, format_value: str) -> int:
-        exported = 0
-        for annotation_key, artifacts in self._artifacts(format_value):
+    def _copy_to_staging(
+        self, staging: Path, format_value: str, *, replacing: StagingTargets | None = None,
+    ) -> int:
+        def sources():
+            for key, artifacts in self._artifacts(format_value):
+                if replacing is not None:
+                    replacing.consume(key)
+                yield key, artifacts
+
+        def write_sample(entry: tuple[str, dict[str, tuple[str, str]]]) -> None:
+            annotation_key, artifacts = entry
             for kind, (relative, digest) in artifacts.items():
                 source = self.layout.resolve_prepared(relative)
-                if not source.is_file() or sha256_file(source) != digest:
+                if not source.is_file():
                     raise ExportCommitError("verified export artifact is missing or changed")
-                replace_business_annotation(staging, annotation_key, ".json" if kind == "json" else ".txt", source.read_bytes())
+                replace_business_annotation(
+                    staging, annotation_key, ".json" if kind == "json" else ".txt", _verified_artifact(source, digest),
+                )
             if format_value == "json":
                 replace_business_annotation(staging, annotation_key, ".txt", None)
             elif format_value == "flat_txt":
                 replace_business_annotation(staging, annotation_key, ".json", None)
-            exported += 1
-        return exported
+
+        # UNIQUE(job_id, annotation_key) uses Windows ordinal comparison. One
+        # operation owns both suffixes, so an annotation is never written twice.
+        total = replacing.total if replacing else None
+        return sum(1 for _ in counted(map_file_work(write_sample, sources()), self.report, "writing_annotations", total))
 
     def _scoped_samples(self):
         """Yield only samples eligible for this task's Export projection."""
@@ -204,15 +283,17 @@ class ExportCommitCoordinator:
         if output_root.exists():
             raise ExportCommitError("task-scoped unlabeled output already exists")
         copied = 0
-        for row in self._scoped_samples():
-            if self._has_annotation(
-                staging,
-                str(row["annotation_key"]),
-                relative_image_path=str(row["relative_image_path"]),
-                moss_enabled=moss_enabled,
-            ):
+
+        def check(entry: tuple[str, str]) -> str | None:
+            key, relative = entry
+            if self._has_annotation(staging, key, relative_image_path=relative, moss_enabled=moss_enabled):
+                return None
+            return safe_relative_path(relative)
+
+        entries = ((str(row["annotation_key"]), str(row["relative_image_path"])) for row in self._scoped_samples())
+        for relative_image_path in counted(map_file_work(check, entries), self.report, "copying_unlabeled", self._scoped_total):
+            if relative_image_path is None:
                 continue
-            relative_image_path = safe_relative_path(str(row["relative_image_path"]))
             source = ensure_within(staging, staging / Path(relative_image_path.replace("\\", os.sep)))
             if not source.is_file():
                 raise ExportCommitError("unlabeled source image is missing")
@@ -245,7 +326,7 @@ class ExportCommitCoordinator:
                         raise PathSafetyError("OCR overlay sidecar is a symbolic link")
                     continue
                 source = canonicalize(source, must_exist=True, directory=False).value
-                raw = source.read_bytes()
+                raw = read_ocr_sidecar_bytes(source)
                 parse_ocr_sidecar(raw, expected_relative_image_path=relative_image_path)
             except (OSError, OcrSidecarError, PathSafetyError) as exc:
                 raise ExportCommitError("OCR overlay sidecar is invalid") from exc
@@ -253,7 +334,7 @@ class ExportCommitCoordinator:
 
     def _copy_ocr_sidecars_to_staging(self, staging: Path) -> int:
         copied = 0
-        for relative_image_path, raw in self._overlay_ocr_sidecars():
+        for relative_image_path, raw in counted(self._overlay_ocr_sidecars(), self.report, "copying_ocr"):
             try:
                 replace_ocr_sidecar(staging, relative_image_path, raw)
             except StagingError as exc:
@@ -276,7 +357,8 @@ class ExportCommitCoordinator:
                         raise PathSafetyError("MOSS overlay sidecar is a symbolic link")
                     continue
                 source = canonicalize(source, must_exist=True, directory=False).value
-                raw = source.read_bytes()
+                with source.open("rb") as stream:
+                    raw = stream.read(MAX_MOSS_BYTES + 2)
                 parse_moss_json(raw)
             except (OSError, MossSidecarError, PathSafetyError) as exc:
                 raise ExportCommitError("MOSS overlay sidecar is invalid") from exc
@@ -284,7 +366,7 @@ class ExportCommitCoordinator:
 
     def _copy_moss_sidecars_to_staging(self, staging: Path) -> int:
         copied = 0
-        for relative_image_path, raw in self._overlay_moss_sidecars():
+        for relative_image_path, raw in counted(self._overlay_moss_sidecars(), self.report, "copying_moss"):
             try:
                 replace_moss_sidecar(staging, relative_image_path, raw)
             except StagingError as exc:
@@ -294,17 +376,30 @@ class ExportCommitCoordinator:
 
     def _provenance_changes(self, staging: Path, format_value: str):
         writer = ReplaceOverlayWriter(self.database, self.layout, self.job_id)
-        for annotation_key, _ in self._artifacts(format_value):
+
+        def verify(entry: tuple[str, dict[str, tuple[str, str]]]) -> ReplaceProvenanceChange | None:
+            key, artifacts = entry
+            # Only the frozen artifact index can authorize final bytes. Check both
+            # suffixes even when Replace is disabled or one was meant to be removed.
+            for kind in ("json", "txt"):
+                target = self._baseline_annotation(staging, key, "." + kind)
+                if kind not in artifacts:
+                    if target.exists():
+                        raise ExportCommitError("unexpected staged export artifact")
+                elif not target.is_file() or sha256_file(target) != artifacts[kind][1]:
+                    raise ExportCommitError("staged export artifact is missing or changed")
+
             if format_value == "flat_txt":
-                yield ReplaceProvenanceChange.delete(annotation_key)
-                continue
-            fingerprint = writer.provenance(annotation_key)
+                return ReplaceProvenanceChange.delete(key)
+            fingerprint = writer.provenance(key)
             if fingerprint is None:
-                continue
-            json_path = self._baseline_annotation(staging, annotation_key, ".json")
-            if not json_path.is_file():
-                raise ExportCommitError("replace provenance has no final JSON artifact")
-            yield ReplaceProvenanceChange.upsert(annotation_key, fingerprint, sha256_file(json_path))
+                return None
+            return ReplaceProvenanceChange.upsert(key, fingerprint, artifacts["json"][1])
+
+        changes = map_file_work(verify, self._artifacts(format_value))
+        for change in counted(changes, self.report, "applying_provenance", self._exported_total):
+            if change is not None:
+                yield change
 
     @staticmethod
     def _baseline_annotation(dataset: Path, annotation_key: str, suffix: str) -> Path:
@@ -329,28 +424,68 @@ class ExportCommitCoordinator:
                 if path.exists():
                     path.unlink()
 
+    def _prepared_export_bytes(self) -> int:
+        """Scan the flat, task-owned export directory without materializing the file list."""
+        folder = ensure_within(self.layout.root, self.layout.root / "prepared" / "export")
+        if not folder.exists():
+            return 0
+        size = 0
+        with os.scandir(long_path(folder)) as entries:
+            for index, entry in enumerate(entries):
+                if index % 256 == 0:
+                    self._active_job()
+                if entry.name.endswith((".txt", ".json")) and entry.is_file(follow_symlinks=False):
+                    size += entry.stat(follow_symlinks=False).st_size
+        return size
+
     def _verify_capacity(self, dataset: Path, parent: Path, *, ocr_enabled: bool, moss_enabled: bool) -> None:
-        """ROADMAP.md:1051 — hard links still cost directory entries, new annotations and a backup."""
-        required = 0
-        # The hard-link staging tree mirrors the complete dataset, while
-        # annotation replacements and unlabeled links are repair-target scoped.
-        cursor: int | None = None
-        while True:
-            page = self.database.page_samples(self.job_id, after_sample_id=cursor, limit=500)
-            if not page:
-                break
-            required += len(page) * STAGING_ENTRY_BYTES * 2
-            cursor = int(page[-1]["sample_id"])
-        for row in self._scoped_samples():
+        def report(phase: str, checked: int, total: int | None) -> None:
+            self._active_job()
+            self.report(phase, checked, total)
+
+        def original_size(key: str) -> int:
+            size = 0
             for suffix in (".txt", ".json"):
-                baseline = self._baseline_annotation(dataset, str(row["annotation_key"]), suffix)
-                if baseline.is_file():
-                    required += baseline.stat().st_size * 2
+                baseline = self._baseline_annotation(dataset, key, suffix)
+                try:
+                    size += baseline.stat().st_size
+                except FileNotFoundError:
+                    pass
+            return size
+
+        def backup_keys():
+            cursor = None
+            while True:
+                self._active_job()
+                page = self.database.page_samples(self.job_id, after_sample_id=cursor, limit=500)
+                if not page:
+                    return
+                for row in page:
+                    if row["in_processing_scope"]:
+                        yield str(row["annotation_key"])
+                cursor = int(page[-1]["sample_id"])
+
+        # The backup includes all in-scope entries, even for a repair that
+        # publishes only its own targets. Prepared outputs can be much larger.
+        report("checking_space", 0, None)
+        prepared = self._prepared_export_bytes()
+        self._backup_total = self.database.count_processing_samples(self.job_id)
+        self._scoped_total = self.database.count_module_samples(self.job_id, "export")
+        required = self.database.count("samples", self.job_id) * STAGING_ENTRY_BYTES * 2
+        sizes = map_file_work(original_size, backup_keys())
+        # Overlay scans still follow for sidecars. Do not advertise 100% early.
+        total = None if ocr_enabled or moss_enabled else self._backup_total
+        original = sum(counted(sizes, report, "checking_space", total))
+        required += original + max(original, prepared)
         if ocr_enabled:
-            for _, raw in self._overlay_ocr_sidecars():
+            for index, (_, raw) in enumerate(self._overlay_ocr_sidecars()):
+                if index % 256 == 0:
+                    self._active_job()
                 required += STAGING_ENTRY_BYTES + len(raw)
         if moss_enabled:
-            for _, raw in self._overlay_moss_sidecars():
+            for index, (_, raw) in enumerate(self._overlay_moss_sidecars()):
+                if index % 256 == 0:
+                    self._active_job()
                 required += STAGING_ENTRY_BYTES + len(raw)
         provenance = provenance_database_path(dataset)
         required += provenance.stat().st_size if provenance.is_file() else 64 * 1024
@@ -362,8 +497,13 @@ class ExportCommitCoordinator:
             raise ExportCommitError(f"export commit needs {required} free bytes but only {free} are available")
 
     def _verify_baseline(self, dataset: Path) -> None:
-        """ROADMAP.md:1058 — re-check the baseline annotations before any journal or directory switch."""
-        for row in self._scoped_samples():
+        """Check original files again before backup. Only the producer pages SQLite."""
+        def verify(row: sqlite3.Row) -> None:
+            try:
+                if not manifest_image_matches(dataset, row):
+                    raise ExportCommitError("an image changed since preflight; run preflight again")
+            except (OSError, PathSafetyError) as exc:
+                raise ExportCommitError("baseline image cannot be re-checked") from exc
             for suffix, recorded in ((".txt", row["original_txt_sha256"]), (".json", row["original_json_sha256"])):
                 baseline = self._baseline_annotation(dataset, str(row["annotation_key"]), suffix)
                 try:
@@ -373,46 +513,45 @@ class ExportCommitCoordinator:
                 if digest != recorded:
                     raise ExportCommitError("baseline annotations changed since preflight; run preflight again")
 
-    def _repair_parent_baselines(self, dataset: Path) -> dict[int, tuple[str | None, str | None]]:
-        """Record the post-commit baseline for direct parent repair targets."""
-        rows = self.database.connection.execute(
-            """SELECT DISTINCT parent_issue.sample_id,parent_sample.annotation_key
-                 FROM repair_target_issues AS link
-                 JOIN issues AS parent_issue ON parent_issue.issue_id=link.parent_issue_id
-                 JOIN samples AS parent_sample ON parent_sample.job_id=parent_issue.job_id
-                    AND parent_sample.sample_id=parent_issue.sample_id
-                WHERE link.repair_job_id=?""",
-            (self.job_id,),
+        work = map_file_work(verify, self._scoped_samples())
+        for _ in counted(work, self.report, "verifying_baseline", self._scoped_total):
+            pass
+
+    def backup_scope(self) -> BackupScope:
+        return BackupScope(
+            self.job_id, lambda cursor: self.database.page_samples(self.job_id, after_sample_id=cursor, limit=500),
+            check_baseline=True,
         )
-        fingerprints: dict[int, tuple[str | None, str | None]] = {}
-        for row in rows:
-            values: list[str | None] = []
-            for suffix in (".txt", ".json"):
-                path = self._baseline_annotation(dataset, str(row["annotation_key"]), suffix)
-                values.append(
-                    sha256_file(path) if read_annotation_state(path) == "nonblank" else None
-                )
-            fingerprints[int(row["sample_id"])] = (values[0], values[1])
-        return fingerprints
 
     def _backup(self, dataset: Path, backup_zip: Path) -> Path:
+        scope = self.backup_scope()
         return write_backup(
-            dataset,
-            backup_zip,
-            lambda cursor: self.database.page_samples(self.job_id, after_sample_id=cursor, limit=500),
+            dataset, backup_zip, scope.page, scope=scope, report=self.report, samples=self._backup_total,
         )
+
+    def commit_task(self, *, reuse_verified_backup: bool = False) -> ExportCommitResult:
+        """Publish a safe pre-swap interruption immediately, even without an app restart."""
+        try:
+            return self.commit(reuse_verified_backup=reuse_verified_backup)
+        except Exception:
+            if self.database.get_job(self.job_id)["status"] in {"committing", "exporting"}:
+                journal = load_journal(self.layout)
+                if journal is not None and classify_export_recovery(journal) == "manual_recommit":
+                    self.database.mark_interrupted(self.job_id)
+            raise
 
     def commit(self, *, reuse_verified_backup: bool = False) -> ExportCommitResult:
         format_value, dataset, ocr_enabled, moss_enabled = self._configuration()
         summary = self.database.module_summary(self.job_id, "export")
         if summary["status"] != "completed":
             raise ExportCommitError("Export must settle every sample before staging")
-        token = self.job_id.replace("-", "")[:24]
         # Keep the journal's authenticated workspace paths for every recommit
         # attempt.  A damaged backup is rebuilt in the same workspace; it must
         # not silently switch to the new default layout.
         existing_journal = load_journal(self.layout)
-        if existing_journal is not None and windows_paths_equal(existing_journal.dataset_root, dataset):
+        if existing_journal is not None:
+            if not existing_journal.has_export_paths(dataset):
+                raise ExportCommitError("Export journal paths do not belong to this task")
             # Recommit must reuse the journal's exact, authenticated paths so
             # legacy sibling layouts remain recoverable after new workspaces
             # became the default.
@@ -430,36 +569,49 @@ class ExportCommitCoordinator:
             workspace.journal_root(self.job_id).mkdir(parents=True, exist_ok=True)
             workspace_parent = workspace.root
         else:
-            parent = dataset.parent
-            staging = parent / f".{dataset.name}.anima-stage-{token}"
-            rollback = parent / f".{dataset.name}.anima-rollback-{token}"
-            backup_dir = parent / f".{dataset.name}.anima-backups"
-            backup = backup_dir / f"{self.job_id}.zip"
-            workspace_parent = parent
+            staging, rollback, backup = legacy_export_paths(dataset, self.job_id)
+            backup_dir = backup.parent
+            workspace_parent = dataset.parent
         if staging.exists() or rollback.exists() or (backup.exists() and not reuse_verified_backup):
             raise ExportCommitError("export commit workspace already exists")
         if reuse_verified_backup:
-            verify_backup(backup)
+            verify_backup(backup, scope=self.backup_scope())
+        dataset_identity = dataset.lstat()
+        staging_identity = None
         self._probe_hardlink_support(workspace_parent)
         self._verify_capacity(dataset, workspace_parent, ocr_enabled=ocr_enabled, moss_enabled=moss_enabled)
         rollback_created = False
         staging_promoted = False
         try:
-            _advance_journal(
-                self.layout, job_id=self.job_id, state="declared", phase="preparing",
-                dataset=dataset, staging=staging, rollback=rollback, backup=backup,
-            )
-            self.database.set_job_status(self.job_id, "committing", current_module_id="export")
+            # Serialize the commit boundary with begin_cancellation. Only the
+            # small journal declaration belongs here, never a dataset scan.
+            with self.database.transaction(immediate=True):
+                self._active_job()
+                _advance_journal(
+                    self.layout, job_id=self.job_id, state="declared", phase="preparing",
+                    dataset=dataset, staging=staging, rollback=rollback, backup=backup,
+                )
+                self.database.set_job_status(self.job_id, "committing", current_module_id="export")
             _advance_journal(
                 self.layout, job_id=self.job_id, state="declared", phase="creating_stage",
                 dataset=dataset, staging=staging, rollback=rollback, backup=backup,
             )
-            staging = create_hardlink_staging(dataset, staging)
-            _advance_journal(
-                self.layout, job_id=self.job_id, state="staging", phase="writing_annotations",
-                dataset=dataset, staging=staging, rollback=rollback, backup=backup,
-            )
-            exported = self._copy_to_staging(staging, format_value)
+            def record_staging(info: os.stat_result) -> None:
+                nonlocal staging_identity
+                staging_identity = info
+                SwitchIdentity(directory_id(dataset_identity), directory_id(info)).write(self.layout.root)
+
+            self.report("creating_stage", 0, None)
+            with StagingTargets(self._replacement_keys()) as replacing:
+                staging = create_hardlink_staging(
+                    dataset, staging, on_created=record_staging, replacing=replacing, report=self.report,
+                )
+                _advance_journal(
+                    self.layout, job_id=self.job_id, state="staging", phase="writing_annotations",
+                    dataset=dataset, staging=staging, rollback=rollback, backup=backup,
+                )
+                exported = self._copy_to_staging(staging, format_value, replacing=replacing)
+                self._exported_total = exported
             if moss_enabled:
                 _advance_journal(
                     self.layout, job_id=self.job_id, state="staging", phase="copying_moss",
@@ -496,19 +648,24 @@ class ExportCommitCoordinator:
                 dataset=dataset, staging=staging, rollback=rollback, backup=backup,
             )
             if reuse_verified_backup:
-                verify_backup(backup)
+                verify_backup(backup, scope=self.backup_scope(), report=self.report, samples=self._backup_total)
             else:
                 self._backup(dataset, backup)
             _advance_journal(
                 self.layout, job_id=self.job_id, state="backup_verified", phase="switching_directories",
                 dataset=dataset, staging=staging, rollback=rollback, backup=backup,
             )
+            if not same_file_identity(dataset, dataset_identity) or not same_file_identity(staging, staging_identity):
+                raise ExportCommitError("dataset or staging directory changed before commit")
+            self.report("switching_directories", 0, None)
             self._replace_directory_with_retry(dataset, rollback)
             rollback_created = True
             _advance_journal(
                 self.layout, job_id=self.job_id, state="rollback_created", phase="switching_directories",
                 dataset=dataset, staging=staging, rollback=rollback, backup=backup,
             )
+            if not same_file_identity(rollback, dataset_identity) or not same_file_identity(staging, staging_identity):
+                raise ExportCommitError("rollback or staging directory changed during commit")
             reveal_staging(staging)
             self._replace_directory_with_retry(staging, dataset)
             staging_promoted = True
@@ -516,34 +673,26 @@ class ExportCommitCoordinator:
                 self.layout, job_id=self.job_id, state="committed", phase="cleanup",
                 dataset=dataset, staging=staging, rollback=rollback, backup=backup,
             )
-            if not dataset.is_dir():
+            if not same_file_identity(dataset, staging_identity):
                 raise ExportCommitError("committed dataset is unavailable")
-            # Everything below runs after the irreversible directory switch, so a
-            # failure here must never turn a committed dataset into a failed job.
-            # Cleanup is therefore best effort and the terminal status is written
-            # first, before any bookkeeping that could raise.
-            self.database.set_job_status(
-                self.job_id, "succeeded_with_issues" if unlabeled > 0 else "succeeded", current_module_id="export",
-            )
-            shutil.rmtree(rollback, ignore_errors=True)
-            try:
-                self.database.update_repair_parent_baselines(
-                    self.job_id,
-                    self._repair_parent_baselines(dataset),
-                )
-                self.database.resolve_repaired_parent_issues(self.job_id)
-            except Exception:
-                # Parent bookkeeping is retried by the next repair commit; the
-                # exported dataset itself is already correct on disk.
-                pass
+            # Keep the committed journal until the task and its parent agree.
+            record_published_export(self.database, self.job_id, unlabeled=unlabeled)
+            self.report("cleanup", 0, None)
+            if same_file_identity(rollback, dataset_identity):
+                remove_owned_tree(rollback, expected=dataset_identity, ignore_errors=True)
             try:
                 # A committed journal is resolved, so the task-local overlay is no
                 # longer needed for recovery.
                 self.layout.discard()
                 self.database.clear_workspace_metadata(self.job_id)
+                release_export_lock(self.database, self.job_id)
             except Exception:
-                pass
+                # The directory switch is final. Keep the claim available for
+                # another cleanup attempt instead of marking the export failed.
+                logging.getLogger(__name__).warning("Export cleanup deferred for %s", self.job_id, exc_info=True)
             return ExportCommitResult(exported, backup, unlabeled, unlabeled_folder)
+        except ExportCommitStopped:
+            raise
         except Exception as exc:
             restored = False
             journal_failure: Exception | None = None
@@ -563,7 +712,7 @@ class ExportCommitCoordinator:
             ):
                 raise ExportCommitError("export directory commit stopped before directory switching") from exc
             try:
-                if not dataset.exists() and rollback.exists():
+                if not dataset.exists() and same_file_identity(rollback, dataset_identity):
                     restored = restore_rollback(dataset, rollback)
             except (DirectoryCommitError, CommitJournalError, OSError):
                 pass
@@ -586,9 +735,13 @@ class ExportCommitCoordinator:
                     journal_failure = journal_error
             # A failed commit must not leave a full hard-link mirror of the dataset behind;
             # only a rollback that still needs recovery keeps its staging tree for diagnosis.
-            if journal_failure is None and state != "rollback_required" and dataset.is_dir() and staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+            if (journal_failure is None and state != "rollback_required"
+                    and dataset.is_dir() and same_file_identity(staging, staging_identity)):
+                remove_owned_tree(staging, expected=staging_identity, ignore_errors=True)
             if self.database.get_job(self.job_id)["status"] in {"exporting", "committing"}:
+                if staging_promoted and journal_failure is None:
+                    self.database.mark_interrupted(self.job_id)
+                    raise ExportCommitError("directory published, export records require recovery") from exc
                 self.database.set_job_status(self.job_id, "failed", current_module_id="export")
             if journal_failure is not None:
                 raise ExportCommitError("export rollback journal cannot be persisted") from journal_failure
@@ -600,47 +753,52 @@ class ExportCommitCoordinator:
         journal = load_journal(layout)
         if journal is None:
             return None
-        if journal.state in {"committed", "rolled_back"}:
-            # A resolved journal must not keep a stale hard-link mirror of the dataset alive.
-            if journal.dataset_root.is_dir() and journal.staging_root.exists():
-                shutil.rmtree(journal.staging_root, ignore_errors=True)
-            if journal.state == "committed" and journal.dataset_root.is_dir() and journal.rollback_root.exists():
-                shutil.rmtree(journal.rollback_root)
-            return str(journal.state)
+        if not journal.has_export_paths(layout.dataset_root):
+            raise ExportCommitError("Export recovery paths do not belong to this task")
         dataset, staging, rollback = journal.dataset_root, journal.staging_root, journal.rollback_root
         try:
-            if journal.state in {"prepared", "backup_verified", "rollback_required"}:
-                if not dataset.exists() and rollback.exists():
+            identities = SwitchIdentity.read(layout.root)
+            stage_info = staging.lstat() if staging.exists() else None
+            old_info = rollback.lstat() if rollback.exists() else None
+            if identities:
+                if stage_info:
+                    identities.verify(staging, identities.staging)
+                if old_info:
+                    identities.verify(rollback, identities.original)
+
+            # Until the first rename is journaled a crash must put the original
+            # back. A failed second rename may have done that already.
+            rolled_back = journal.state in {"prepared", "backup_verified", "rollback_required", "rolled_back"}
+            if journal.state == "rollback_created" and dataset.is_dir() and old_info is None:
+                rolled_back = bool(stage_info) or bool(identities and directory_id(dataset.lstat()) == identities.original)
+            if rolled_back:
+                if not dataset.exists() and old_info:
                     restore_rollback(dataset, rollback)
-                if staging.exists():
-                    shutil.rmtree(staging)
-                _advance_journal(
-                    layout, job_id=journal.job_id, state="rolled_back", phase="cleanup",
-                    dataset=dataset, staging=staging, rollback=rollback, backup=journal.backup_zip,
-                )
-                return "rolled_back"
-            if journal.state == "rollback_created":
-                # A failed second rename can already have restored the old
-                # directory while the journal update itself was interrupted.
-                if dataset.is_dir() and not rollback.exists() and staging.is_dir():
-                    shutil.rmtree(staging)
-                    _advance_journal(
-                        layout, job_id=journal.job_id, state="rolled_back", phase="cleanup",
-                        dataset=dataset, staging=staging, rollback=rollback, backup=journal.backup_zip,
-                    )
-                    return "rolled_back"
-                if not dataset.exists() and staging.is_dir():
+                if not dataset.is_dir() or rollback.exists():
+                    raise ExportCommitError("commit recovery has no consistent original directory")
+                if identities:
+                    identities.verify(dataset, identities.original)
+                if stage_info:
+                    remove_owned_tree(staging, expected=stage_info)
+                state: JournalState = "rolled_back"
+            elif journal.state in {"committed", "rollback_created"}:
+                if not dataset.exists() and journal.state == "rollback_created" and stage_info:
                     reveal_staging(staging)
                     ExportCommitCoordinator._replace_directory_with_retry(staging, dataset)
-                if not dataset.is_dir():
-                    raise ExportCommitError("commit recovery has no consistent dataset directory")
-                if rollback.exists():
-                    shutil.rmtree(rollback)
+                if not dataset.is_dir() or staging.exists():
+                    raise ExportCommitError("commit recovery has no consistent published directory")
+                if identities:
+                    identities.verify(dataset, identities.staging)
+                if old_info:
+                    remove_owned_tree(rollback, expected=old_info)
+                state = "committed"
+            else:
+                raise ExportCommitError("unknown commit journal state")
+            if state != journal.state:
                 _advance_journal(
-                    layout, job_id=journal.job_id, state="committed", phase="cleanup",
+                    layout, job_id=journal.job_id, state=state, phase="cleanup",
                     dataset=dataset, staging=staging, rollback=rollback, backup=journal.backup_zip,
                 )
-                return "committed"
-        except (OSError, DirectoryCommitError, CommitJournalError) as exc:
+            return state
+        except (OSError, ValueError, DirectoryCommitError, CommitJournalError) as exc:
             raise ExportCommitError("export commit recovery failed") from exc
-        raise ExportCommitError("unknown commit journal state")

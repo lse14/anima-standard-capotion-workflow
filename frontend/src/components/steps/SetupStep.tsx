@@ -9,7 +9,6 @@ export type SetupStepProps = {
   draft: Pick<Draft, "sourceRoot" | "workMode" | "outputRoot" | "overwriteMode" | "imageDecode" | "recursive">;
   defaults: Pick<Draft, "workMode" | "overwriteMode" | "imageDecode" | "recursive">;
   taskLocked: boolean;
-  profileResourcesReady: boolean;
   presets: readonly AnnotationPreset[];
   selectedPresetId: string;
   presetName: string;
@@ -17,7 +16,6 @@ export type SetupStepProps = {
   t: Translate;
   guidanceCopy: FieldGuidanceCopy;
   pathPickerCopy: PathPickerCopy;
-  copy: { preflightHint: string; profileReady: string; profileUnavailable: string };
   onSourceRootChange: (value: string) => void;
   onWorkModeChange: (value: Draft["workMode"]) => void;
   onOutputRootChange: (value: string) => void;
@@ -31,34 +29,13 @@ export type SetupStepProps = {
 };
 
 export function SetupStep({
-  draft, defaults, taskLocked, profileResourcesReady, presets, selectedPresetId, presetName, persistenceWarning, t, guidanceCopy, pathPickerCopy, copy,
+  draft, defaults, taskLocked, presets, selectedPresetId, presetName, persistenceWarning, t, guidanceCopy, pathPickerCopy,
   onSourceRootChange, onWorkModeChange, onOutputRootChange, onOverwriteModeChange, onInvalidImageActionChange, onRecursiveChange,
   onPresetSelect, onPresetNameChange, onSavePreset, onDeletePreset,
 }: SetupStepProps) {
   return <>
-    <div className="step-intro"><p>{copy.preflightHint}</p><span className={`status ${profileResourcesReady ? "available" : "failed"}`}>{profileResourcesReady ? copy.profileReady : copy.profileUnavailable}</span></div>
-    <section className="annotation-presets" aria-labelledby="annotation-presets-heading">
-      <div className="subsection-heading"><h3 id="annotation-presets-heading">{t("taskPresets")}</h3></div>
-      <div className="form-grid">
-        <FormField id="annotation-preset-select" label={t("taskPreset")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_taskPreset") }}>
-          <select id="annotation-preset-select" disabled={taskLocked} value={selectedPresetId} onChange={(event) => onPresetSelect(event.target.value)}>
-            <option value="">{t("noTaskPreset")}</option>
-            {presets.map((preset) => <option key={preset.presetId} value={preset.presetId}>{preset.name}</option>)}
-          </select>
-        </FormField>
-        <FormField id="annotation-preset-name" label={t("presetName")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_taskPreset") }}>
-          <input id="annotation-preset-name" disabled={taskLocked} value={presetName} onChange={(event) => onPresetNameChange(event.target.value)} placeholder={t("taskPresetNamePlaceholder")} />
-        </FormField>
-      </div>
-      <div className="step-actions">
-        <button type="button" disabled={taskLocked || !presetName.trim()} onClick={onSavePreset}>{t("saveTaskPreset")}</button>
-        <button className="secondary" type="button" disabled={taskLocked || !selectedPresetId} onClick={onDeletePreset}>{t("deleteTaskPreset")}</button>
-      </div>
-      <p className="hint">{t("taskPresetHelp")}</p>
-      {persistenceWarning && <p className="resource-warning" role="status" data-persistence-warning>{persistenceWarning}</p>}
-    </section>
     <div data-config-surface="setup" className="form-grid">
-      <FormField id="setup-source-dataset" label={t("sourceDataset")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_sourceDataset") }}>
+      <FormField id="setup-source-dataset" wide label={t("sourceDataset")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_sourceDataset") }}>
         <PathPicker id="setup-source-dataset" purpose="source_dataset" disabled={taskLocked} value={draft.sourceRoot} onChange={onSourceRootChange} placeholder={t("absoluteWindowsPath")} copy={pathPickerCopy} />
       </FormField>
       <FormField id="setup-work-mode" label={t("workMode")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_workMode"), defaultValue: defaults.workMode === "in_place" ? t("inPlace") : t("fullCopy") }}>
@@ -85,6 +62,25 @@ export function SetupStep({
         <li>{t("inputFormatHelpValidation")}</li>
       </ul>
     </details>
-    <p className="hint">{copy.preflightHint}</p>
+    <section className="annotation-presets" aria-labelledby="annotation-presets-heading">
+      <div className="subsection-heading"><h3 id="annotation-presets-heading">{t("taskPresets")}</h3></div>
+      <div className="form-grid">
+        <FormField id="annotation-preset-select" label={t("taskPreset")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_taskPreset") }}>
+          <select id="annotation-preset-select" disabled={taskLocked} value={selectedPresetId} onChange={(event) => onPresetSelect(event.target.value)}>
+            <option value="">{t("noTaskPreset")}</option>
+            {presets.map((preset) => <option key={preset.presetId} value={preset.presetId}>{preset.name}</option>)}
+          </select>
+        </FormField>
+        <FormField id="annotation-preset-name" label={t("presetName")} copy={guidanceCopy} guidance={{ description: t("fieldHelp_taskPreset") }}>
+          <input id="annotation-preset-name" maxLength={200} disabled={taskLocked} value={presetName} onChange={(event) => onPresetNameChange(event.target.value)} placeholder={t("taskPresetNamePlaceholder")} />
+        </FormField>
+      </div>
+      <div className="step-actions">
+        <button type="button" disabled={taskLocked || !presetName.trim()} onClick={onSavePreset}>{t("saveTaskPreset")}</button>
+        <button className="secondary" type="button" disabled={taskLocked || !selectedPresetId} onClick={onDeletePreset}>{t("deleteTaskPreset")}</button>
+      </div>
+      <p className="hint">{t("taskPresetHelp")}</p>
+      {persistenceWarning && <p className="resource-warning" role="status" data-persistence-warning>{persistenceWarning}</p>}
+    </section>
   </>;
 }

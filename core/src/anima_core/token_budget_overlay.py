@@ -1,8 +1,8 @@
 """Prepared annotation and review records owned by the Token Budget Core module."""
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,12 +11,16 @@ from typing import Mapping
 from anima_caption_format import flat_txt_sha256
 from anima_caption_format.normalizer import CaptionDisplayPolicy
 
-from .classify_overlay import ClassifyJsonError, parse_annotation_json, serialize_annotation_json
-from .contracts import canonical_json
+from .annotation_json import (
+    MAX_JSON_BYTES, ClassifyJsonError, parse_annotation_json, read_annotation_bytes, read_json_metadata, serialize_annotation_json,
+)
+from .annotation_publication import Artifact, JsonWrite, recover_annotation
+from .contracts import WorkLease, canonical_json, sha256_json
 from .db import StateDatabase
 from .overlay import BaselineView, OverlayError, OverlayLayout, WorkingAnnotationView
-from .path_safety import PathSafetyError, safe_relative_path, sha256_file, windows_paths_equal
+from .path_safety import PathSafetyError, safe_relative_path, windows_paths_equal
 from .token_budget_protocol import TokenBudgetOutcomeV1
+from .worker_protocol import MAX_FRAME_BYTES
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -28,8 +32,7 @@ class TokenBudgetOverlayError(OverlayError):
 
 
 def _annotation_relative_path(layout: OverlayLayout, annotation_key: str) -> str:
-    target = layout.annotation_path(annotation_key, ".json")
-    return safe_relative_path(str(target.relative_to(layout.root)).replace("/", "\\"))
+    return layout.annotation_relative(annotation_key, ".json")
 
 
 @dataclass(frozen=True)
@@ -80,7 +83,7 @@ class TokenBudgetOverlayWriter:
         if not isinstance(root, str) or not root:
             raise TokenBudgetOverlayError("Token Budget job has no annotation overlay")
         layout = OverlayLayout.open_existing(root, job_id)
-        return cls(database, layout, WorkingAnnotationView(layout=layout, baseline=BaselineView(layout.dataset_root)), job_id)
+        return cls(database, layout, WorkingAnnotationView(BaselineView(layout.dataset_root), layout), job_id)
 
     def _record_relative(self, sample_id: int) -> str:
         if type(sample_id) is not int or sample_id < 1:
@@ -97,11 +100,12 @@ class TokenBudgetOverlayWriter:
 
     def _parse_record(self, path: Path, *, sample_id: int | None = None, lease_id: str | None = None) -> TokenBudgetRecord:
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            value = read_json_metadata(path, 2 * MAX_FRAME_BYTES)
+        except (OSError, ValueError) as exc:
             raise TokenBudgetOverlayError("Token Budget record is unreadable") from exc
         expected = {"schemaVersion", "sampleId", "leaseId", "status", "originalTokens", "finalTokens", "removed", "flatTextSha256", "annotationRelativePath", "maxTokens"}
-        if not isinstance(value, dict) or set(value) != expected or value.get("schemaVersion") != 1:
+        if (not isinstance(value, dict) or set(value) != expected
+                or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1):
             raise TokenBudgetOverlayError("Token Budget record fields are invalid")
         record_sample = value.get("sampleId")
         record_lease = value.get("leaseId")
@@ -114,7 +118,8 @@ class TokenBudgetOverlayWriter:
         removed = value.get("removed")
         if (
             type(record_sample) is not int or record_sample < 1 or not isinstance(record_lease, str) or not record_lease
-            or status not in _STATUSES or type(original) is not int or original < 0 or type(final) is not int or final < 0
+            or not isinstance(status, str) or status not in _STATUSES
+            or type(original) is not int or original < 0 or type(final) is not int or final < 0
             or type(max_tokens) is not int or max_tokens < 1 or final > max_tokens
             or not isinstance(digest, str) or _SHA256.fullmatch(digest) is None
             or not isinstance(relative, str) or not isinstance(removed, dict)
@@ -129,13 +134,21 @@ class TokenBudgetOverlayWriter:
         fields = ("quality", "environment", "tags", "appearance")
         if set(removed) != set(fields) or not all(isinstance(removed[field], list) and all(isinstance(entry, str) and entry for entry in removed[field]) for field in fields):
             raise TokenBudgetOverlayError("Token Budget removal record is invalid")
+        if status == "within_budget":
+            if original != final or any(removed.values()):
+                raise TokenBudgetOverlayError("within-budget audit is inconsistent")
+        elif original <= max_tokens or not any(removed.values()):
+            raise TokenBudgetOverlayError("trimming audit is inconsistent")
         if sample_id is not None and record_sample != sample_id:
             raise TokenBudgetOverlayError("Token Budget record sample identity is invalid")
         if lease_id is not None and record_lease != lease_id:
             raise TokenBudgetOverlayError("Token Budget record lease identity is invalid")
         return TokenBudgetRecord(record_sample, record_lease, status, original, final, {field: list(removed[field]) for field in fields}, digest, safe, max_tokens)
 
-    def prepare_and_commit(self, *, sample_id: int, lease_id: str, annotation_key: str, outcome: TokenBudgetOutcomeV1, caption_format: Mapping[str, object], max_tokens: int) -> TokenBudgetRecord:
+    def _prepare_record(
+        self, sample_id: int, lease_id: str, annotation_key: str, outcome: TokenBudgetOutcomeV1,
+        caption_format: Mapping[str, object], max_tokens: int,
+    ) -> tuple[TokenBudgetRecord, bytes]:
         if outcome.status not in _STATUSES or outcome.annotation is None or outcome.flat_text_sha256 is None or outcome.removed is None or outcome.original_tokens is None or outcome.final_tokens is None:
             raise TokenBudgetOverlayError("Token Budget outcome is not committable")
         if outcome.final_tokens > max_tokens:
@@ -147,14 +160,41 @@ class TokenBudgetOverlayWriter:
             raise TokenBudgetOverlayError("Token Budget output annotation is invalid") from exc
         if annotation is None or flat_txt_sha256(annotation, policy) != outcome.flat_text_sha256:
             raise TokenBudgetOverlayError("Token Budget output hash is invalid")
-        prepared, digest = self.layout.write_prepared("token_budget", lease_id, ".json", serialize_annotation_json(annotation))
-        prepared_relative = safe_relative_path(str(prepared.relative_to(self.layout.root)).replace("/", "\\"))
         record = TokenBudgetRecord(sample_id, lease_id, outcome.status, outcome.original_tokens, outcome.final_tokens, outcome.removed, outcome.flat_text_sha256, _annotation_relative_path(self.layout, annotation_key), max_tokens)
-        # The durable record is written before SQLite reaches prepared state so recovery can prove the annotation transaction.
-        self._write_record(self._record_relative(sample_id), record.to_dict())
-        self._write_record(self._prepared_record_relative(lease_id), record.to_dict())
-        self.database.stage_prepared_artifact(self.job_id, sample_id, lease_id=lease_id, relative_path=prepared_relative, sha256=digest)
-        self.layout.commit_prepared(prepared_relative, digest, annotation_key, ".json")
+        return record, serialize_annotation_json(annotation)
+
+    def _stage_files(self, record: TokenBudgetRecord, data: bytes) -> Artifact:
+        path, digest = self.layout.write_prepared("token_budget", record.lease_id, ".json", data)
+        # Only lease-scoped files can be created before SQLite confirms ownership.
+        self._write_record(self._prepared_record_relative(record.lease_id), record.to_dict())
+        return safe_relative_path(str(path.relative_to(self.layout.root))), digest
+
+    def _publish_record(self, record: TokenBudgetRecord) -> None:
+        self._write_record(self._record_relative(record.sample_id), record.to_dict())
+
+    def plan_write(
+        self, lease: WorkLease, key: str, outcome: TokenBudgetOutcomeV1,
+        caption_format: Mapping[str, object], max_tokens: int,
+    ) -> JsonWrite:
+        record, data = self._prepare_record(
+            lease.sampleId, str(lease.leaseId), key, outcome, caption_format, max_tokens,
+        )
+        return JsonWrite(
+            lease, key, lambda: self._stage_files(record, data),
+            after_publish=lambda: self._publish_record(record),
+        )
+
+    def prepare_and_commit(
+        self, *, sample_id: int, lease_id: str, annotation_key: str, outcome: TokenBudgetOutcomeV1,
+        caption_format: Mapping[str, object], max_tokens: int,
+    ) -> TokenBudgetRecord:
+        record, data = self._prepare_record(sample_id, lease_id, annotation_key, outcome, caption_format, max_tokens)
+        relative, digest = self._stage_files(record, data)
+        self.database.stage_prepared_artifact(
+            self.job_id, sample_id, lease_id=lease_id, relative_path=relative, sha256=digest,
+        )
+        self.layout.commit_prepared(relative, digest, annotation_key, ".json")
+        self._publish_record(record)
         return record
 
     def write_overflow_review(self, *, sample_id: int, lease_id: str, original_tokens: int, final_tokens: int, removed: Mapping[str, list[str]], max_tokens: int, resource_id: str, resource_fingerprint: str) -> None:
@@ -180,27 +220,49 @@ class TokenBudgetOverlayWriter:
         return record
 
     def recover_prepared(self, job_id: str, sample_id: int, prepared_relative_path: str, expected_sha256: str) -> bool:
-        if job_id != self.job_id or _SHA256.fullmatch(expected_sha256) is None:
+        if job_id != self.job_id or not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256):
             return False
+        job = self.database.get_job(job_id)
+        config = json.loads(job["config_json"])
+        if not isinstance(config, dict) or sha256_json(config) != job["config_hash"]:
+            raise TokenBudgetOverlayError("Token Budget recovery configuration changed")
+        policy = CaptionDisplayPolicy.from_mapping(config["captionFormat"])
         try:
             row = self.database.get_sample_with_state(job_id, sample_id)
             lease_id = row["lease_id"]
-            if row["current_module_id"] != "token_budget" or row["status"] != "prepared" or not isinstance(lease_id, str):
+            if not isinstance(lease_id, str):
                 return False
-            expected_relative = f"prepared\\token_budget\\{lease_id}.json"
-            if safe_relative_path(prepared_relative_path) != expected_relative or row["prepared_artifact_relative_path"] != prepared_relative_path or row["prepared_artifact_sha256"] != expected_sha256:
+            record = self._parse_record(
+                self.layout.resource_path(self._prepared_record_relative(lease_id)),
+                sample_id=sample_id, lease_id=lease_id,
+            )
+            if (record.annotation_relative_path != _annotation_relative_path(self.layout, str(row["annotation_key"]))
+                    or record.max_tokens != config["tokenBudget"]["maxTokens"]):
                 return False
-            record = self._parse_record(self.layout.resource_path(self._prepared_record_relative(lease_id)), sample_id=sample_id, lease_id=lease_id)
-            if record.annotation_relative_path != _annotation_relative_path(self.layout, str(row["annotation_key"])):
+
+            def matches_record(path: Path) -> bool:
+                data = read_annotation_bytes(path, MAX_JSON_BYTES)
+                if hashlib.sha256(data).hexdigest() != expected_sha256:
+                    return False
+                annotation = parse_annotation_json(data)
+                return annotation is not None and flat_txt_sha256(annotation, policy) == record.flat_text_sha256
+
+            if not recover_annotation(
+                self.layout, row, "token_budget", prepared_relative_path, expected_sha256, validate=matches_record,
+            ):
                 return False
-            target = self.layout.annotation_path(str(row["annotation_key"]), ".json")
-            prepared = self.layout.resolve_prepared(prepared_relative_path)
-            if target.is_file() and sha256_file(target) == expected_sha256:
-                if prepared.is_file() and sha256_file(prepared) == expected_sha256:
-                    prepared.unlink()
-                return True
-            if not prepared.is_file() or sha256_file(prepared) != expected_sha256:
-                return False
-            return sha256_file(self.layout.commit_prepared(prepared_relative_path, expected_sha256, str(row["annotation_key"]), ".json")) == expected_sha256
-        except (KeyError, OSError, PathSafetyError, TokenBudgetOverlayError, ValueError):
+        except TokenBudgetOverlayError as exc:
+            if isinstance(exc.__cause__, OSError) and not isinstance(exc.__cause__, FileNotFoundError):
+                raise
             return False
+        except (KeyError, PathSafetyError, ValueError):
+            return False
+        except OSError as exc:
+            raise TokenBudgetOverlayError("Token Budget annotation recovery could not finish") from exc
+        # Never requeue an already promoted projection if its export record
+        # cannot be published yet. Keep the lease and retry after the I/O error.
+        try:
+            self._publish_record(record)
+        except OSError as exc:
+            raise TokenBudgetOverlayError("Token Budget record publication could not finish") from exc
+        return True

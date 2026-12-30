@@ -8,6 +8,8 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from anima_dictionary import read_dictionary
+
 from .contracts import canonical_json
 from .path_safety import PathSafetyError, canonicalize, ensure_within, safe_relative_path, sha256_file
 from .resource_catalog import ResourceCatalogError, ResourcePackage
@@ -261,8 +263,8 @@ class ClassifyResourceManifestV1:
 
     def _verify_dictionary(self, path: Path) -> None:
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            value = read_dictionary(path)
+        except (OSError, ValueError, RecursionError) as exc:
             raise ClassifyResourceError("classification dictionary is not strict UTF-8 JSON") from exc
         if not isinstance(value, dict) or set(value) != {"metadata", "entries"}:
             raise ClassifyResourceError("classification dictionary root is invalid")

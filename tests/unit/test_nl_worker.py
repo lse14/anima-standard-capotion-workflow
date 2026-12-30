@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
+import threading
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -129,6 +133,12 @@ class _Client:
     async def post(self, url: str, **kwargs):
         self.calls.append({"url": url, **kwargs})
         return _Response()
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        assert method == "POST"
+        reply = await self.post(url, **kwargs)
+        yield httpx.Response(reply.status_code, headers=reply.headers, content=reply.content)
 
     async def aclose(self) -> None:
         return None
@@ -766,6 +776,80 @@ class NlWorkerTests(unittest.TestCase):
                         content = client.calls[0]["json"]["messages"][1]["content"]
                         self.assertEqual(expected_types, [part["type"] for part in content])
 
+    def test_budget_exhaustion_never_uses_phantom_rpm_or_retry_delay(self):
+        async def scenario(client, rpm):
+            worker = NlWorker()
+            hello = _hello()
+            hello["apiPolicy"].update(maxRequestsPerMinute=rpm, concurrency=1)
+            payload = _process()
+            payload["httpAttemptAllowance"] = 1
+            payload["items"].append(dict(payload["items"][0], sampleId=2, leaseId="lease-2"))
+            delays = []
+            async def observe(delay):
+                delays.append(delay)
+                worker.cancel()
+            with patch("anima_nl_worker.worker.httpx.AsyncClient", return_value=client), \
+                 patch("anima_nl_worker.worker.asyncio.sleep", observe):
+                await worker.initialize(hello)
+                results = await worker.process(*parse_process(payload))
+                await worker.close()
+            self.assertEqual([], delays)
+            self.assertEqual(1, len(client.calls))
+            self.assertEqual(1, len(worker._rpm_times))
+            self.assertEqual([1, 0], [item["httpAttempts"] for item in results])
+            self.assertEqual("nl_budget_exhausted", results[-1]["code"])
+        for client, rpm in ((_Client(), 1), (_Client(), 60), (_SequenceClient([_RetryableResponse()]), 1)):
+            with self.subTest(rpm=rpm, client=type(client).__name__):
+                asyncio.run(scenario(client, rpm))
+
+    def test_distinct_small_inputs_encode_concurrently_and_large_sources_run_alone(self):
+        from anima_nl_worker import images
+        from time import sleep
+
+        async def scenario(folder, big):
+            payload = _process()
+            payload["items"] = []
+            for i in range(4):
+                path = folder / f"{i}.png"
+                Image.new("RGB", (8, 8), (i, 0, 0)).save(path)
+                payload["items"].append(dict(_process()["items"][0], imagePath=str(path), sampleId=i + 1,
+                                             leaseId=f"lease-{i}", relativeImagePath=path.name))
+            payload["httpAttemptAllowance"] = 4
+            worker = NlWorker()
+            client = _ConcurrencyClient()
+            peak = active = 0
+            original = images.ImageOps.exif_transpose
+            lane = threading.Barrier(2, timeout=2)
+            def inspect(source, **kwargs):
+                nonlocal peak, active
+                active += 1
+                peak = max(peak, active)
+                try:
+                    if big:
+                        sleep(0.025)
+                    else:
+                        lane.wait()
+                    return original(source, **kwargs)
+                finally:
+                    active -= 1
+            hello = _hello()
+            hello["apiPolicy"]["concurrency"] = 4
+            with patch("anima_nl_worker.worker.httpx.AsyncClient", return_value=client), \
+                 patch.object(images, "ENCODING_PIXEL_BUDGET", 63 if big else 256, create=True), \
+                 patch.object(images.ImageOps, "exif_transpose", inspect):
+                await worker.initialize(hello)
+                results = await worker.process(*parse_process(payload))
+                await worker.close()
+            self.assertEqual(1 if big else 2, peak)
+            self.assertEqual([1, 2, 3, 4], [v["sampleId"] for v in results])
+            self.assertEqual(["nl_result"] * 4, [v["payloadType"] for v in results])
+            self.assertEqual(4, len(client.calls))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for big in (False, True):
+                with self.subTest(big=big):
+                    asyncio.run(scenario(Path(temporary), big))
+
     def test_shared_attempt_budget_prevents_second_http_request(self) -> None:
         client = _Client()
         payload = _process()
@@ -860,6 +944,50 @@ class NlWorkerTests(unittest.TestCase):
         self.assertEqual(("nl_issue", "nl_response_invalid", 2), (result["payloadType"], result["code"], result["httpAttempts"]))
         self.assertEqual(2, len(client.calls))
 
+    def test_encoding_yields_to_network_tasks_and_only_one_large_source_is_open_at_a_time(self) -> None:
+        client = _Client()
+        payload = _process()
+        payload["httpAttemptAllowance"] = 3
+        payload["items"] = [
+            dict(payload["items"][0], sampleId=i, leaseId=f"lease-{i}", relativeImagePath=f"test-{i}.png")
+            for i in range(1, 4)
+        ]
+        event_loop_thread = threading.get_ident()
+        yield_event = threading.Event()
+        active = 0
+        peak = 0
+        threads = []
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+
+            def encode(path):
+                nonlocal active, peak
+                active += 1
+                peak = max(active, peak)
+                threads.append(threading.get_ident())
+                try:
+                    loop.call_soon_threadsafe(yield_event.set)
+                    if threading.get_ident() != event_loop_thread:
+                        self.assertTrue(yield_event.wait(3))
+                    return encode_image_data_url(path)
+                finally:
+                    active -= 1
+
+            with patch("anima_nl_worker.worker.httpx.AsyncClient", return_value=client), \
+                    patch("anima_nl_worker.worker.encode_image_data_url", side_effect=encode):
+                worker = NlWorker()
+                await worker.initialize(_hello())
+                items, allowance = parse_process(payload)
+                results = await worker.process(items, allowance)
+                await worker.close()
+                self.assertEqual(["nl_result"] * 3, [item["payloadType"] for item in results])
+
+        asyncio.run(scenario())
+        self.assertEqual(3, len(threads))
+        self.assertNotIn(event_loop_thread, threads)
+        self.assertEqual(1, peak)
+
     def test_requests_respect_the_configured_concurrency(self) -> None:
         client = _ConcurrencyClient()
         payload = _process()
@@ -917,6 +1045,47 @@ class NlWorkerTests(unittest.TestCase):
         self.assertEqual("nl_result", results[1]["payloadType"])
         self.assertEqual(1, len(client.calls))
 
+    def test_http_response_is_bounded_while_streaming_and_error_bodies_are_skipped(self):
+        class LongReply(httpx.AsyncByteStream):
+            def __init__(self):
+                self.reads = 0
+                self.closed = False
+
+            async def __aiter__(self):
+                for _ in range(64):
+                    self.reads += 1
+                    yield b"x" * 65_536
+
+            async def aclose(self):
+                self.closed = True
+
+        for status in (200, 401):
+            replies = []
+            def handler(_):
+                response = LongReply()
+                replies.append(response)
+                return httpx.Response(status, stream=response)
+
+            async def scenario():
+                client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+                with patch("anima_nl_worker.worker.httpx.AsyncClient", return_value=client):
+                    worker = NlWorker()
+                    await worker.initialize(_hello())
+                    try:
+                        items, allowance = parse_process(_process())
+                        return (await worker.process(items, allowance))[0]
+                    finally:
+                        await worker.close()
+
+            with self.subTest(status=status):
+                outcome = asyncio.run(scenario())
+                self.assertEqual("nl_response_invalid" if status == 200 else "nl_auth_failed", outcome["code"])
+                self.assertEqual(len(replies), outcome["httpAttempts"])
+                self.assertTrue(replies)
+                for reply in replies:
+                    self.assertTrue(reply.closed)
+                    self.assertLessEqual(reply.reads, 17 if status == 200 else 0)
+
     def test_unexpected_request_failure_becomes_an_issue_instead_of_escaping(self) -> None:
         # F23: gather without return_exceptions propagated any non-HTTP error out of main().
         client = _CrashingClient()
@@ -931,6 +1100,40 @@ class NlWorkerTests(unittest.TestCase):
             results = asyncio.run(scenario())
         self.assertEqual(("nl_issue", "nl_processing_failed"), (results[0]["payloadType"], results[0]["code"]))
         self.assertNotIn("unexpected client failure", results[0]["message"])
+        self.assertEqual(1, results[0]["httpAttempts"])
+
+    def test_rpm_evicts_expired_timestamps_without_rescanning_live_requests(self) -> None:
+        from types import SimpleNamespace
+
+        checked = 0
+
+        class Stamp(float):
+            def __rsub__(self, now):
+                nonlocal checked
+                checked += 1
+                return now - float(self)
+
+        async def scenario():
+            worker = NlWorker()
+            hello = _hello()
+            hello["apiPolicy"]["maxRequestsPerMinute"] = 100_000
+            with patch("anima_nl_worker.worker.httpx.AsyncClient", return_value=_Client()):
+                await worker.initialize(hello)
+                items, allowance = parse_process(_process())
+                await worker.process(items, allowance)
+                stamps = worker._rpm_times
+                self.assertIsNotNone(stamps)
+                stamps.clear()
+                stamps.extend([Stamp(22), Stamp(40), Stamp(40.01)])
+                stamps.extend(Stamp(95) for _ in range(20_000))
+                with patch.object(worker_module, "time", SimpleNamespace(monotonic=lambda: 100.0)):
+                    self.assertTrue(await worker._wait_rpm())
+                self.assertEqual(20_002, len(stamps))
+                self.assertEqual((40.01, 100.0), (stamps[0], stamps[-1]))
+                self.assertLessEqual(checked, 3)
+                await worker.close()
+
+        asyncio.run(scenario())
 
     def test_rpm_window_is_not_reset_between_batches(self) -> None:
         # F26: the sliding window used to be cleared on every process() call.
@@ -998,6 +1201,41 @@ class NlWorkerTests(unittest.TestCase):
         ):
             with self.subTest(wrapped=wrapped):
                 self.assertEqual(caption, validate_nl(wrapped))
+
+    def test_resizing_obeys_the_pixel_cap_even_when_both_dimensions_round_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "large.png"
+            Image.new("RGB", (3100, 2700), "blue").save(path, compress_level=1)
+            data = base64.b64decode(encode_image_data_url(path).split(",", 1)[1])
+            with Image.open(io.BytesIO(data)) as decoded:
+                self.assertLessEqual(decoded.width * decoded.height, 8_000_000)
+                self.assertGreater(decoded.width * decoded.height, 7_995_000)
+                self.assertLessEqual(max(decoded.size), 4096)
+
+    def test_transparency_rotation_and_opaque_jpeg_match_the_original_encoding(self) -> None:
+        from PIL import ImageOps
+        with tempfile.TemporaryDirectory() as temporary:
+            for mode in ("RGBA", "RGB", "LA", "L", "P"):
+                with self.subTest(mode=mode):
+                    path = Path(temporary) / f"{mode}.png"
+                    gradient = Image.linear_gradient("L").resize((257, 259))
+                    original = Image.merge("RGB", (gradient, gradient.transpose(Image.Transpose.FLIP_TOP_BOTTOM),
+                                                   gradient.transpose(Image.Transpose.FLIP_LEFT_RIGHT))).convert(mode)
+                    if mode in {"RGBA", "LA"}:
+                        original.putalpha(gradient)
+                    exif = Image.Exif()
+                    exif[274] = 6
+                    original.save(path, exif=exif, **({"transparency": 7} if mode == "P" else {}))
+                    output = io.BytesIO()
+                    with Image.open(path) as source:
+                        expected = ImageOps.exif_transpose(source)
+                        if mode in {"RGBA", "LA", "P"}:
+                            background = Image.new("RGBA", expected.size, "#FFFFFF")
+                            background.alpha_composite(expected.convert("RGBA"))
+                            expected = background
+                        expected.convert("RGB").save(output, format="JPEG", quality=95, optimize=True)
+                    encoded = base64.b64decode(encode_image_data_url(path).split(",", 1)[1])
+                    self.assertEqual(output.getvalue(), encoded)
 
     def test_image_encoding_applies_jpeg_data_url(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

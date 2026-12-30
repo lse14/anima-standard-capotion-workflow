@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from .api_context import ControlPlaneContext, bad_request, conflict, not_found
 from .api_models import (
@@ -22,14 +22,13 @@ from .api_models import (
 )
 from .credentials import CredentialStoreError, DpapiCredentialStore
 from .db import StateDatabase
-from .nl_profiles import NlApiProfile, NlProfileError, default_nl_prompt
+from .nl_profiles import NlApiProfile, NlProfileError, NlProfileRollbackError, default_nl_prompt
 from .nl_prompt_presets import (
     NlPromptPreset,
     PromptPresetConflictError,
     PromptPresetNotFoundError,
     PromptPresetValidationError,
 )
-from .nl_manual_review import NlManualWriteService
 from .repair import RepairPreparationError
 from .pipeline_dispatch import PipelineError
 from .scheduler import BoundedScheduler, SchedulerError
@@ -220,11 +219,11 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
     @router.get("/api/nl/profiles")
     def list_nl_profiles() -> dict[str, object]:
         try:
-            profiles = context.profile_store.load_all()
+            default, profiles = context.profile_store.load_document()
         except NlProfileError as exc:
             raise bad_request(exc) from exc
         return {
-            "defaultProfileId": context.profile_store.default_profile_id(),
+            "defaultProfileId": default,
             "profiles": [_profile_response(profile, credentials=context.credential_store) for profile in profiles],
         }
 
@@ -265,18 +264,13 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
     @router.post("/api/nl/profiles/{profile_id}/copy")
     def copy_nl_profile(profile_id: str, body: _ProfileCopyBody) -> dict[str, object]:
         try:
-            source = next(item for item in context.profile_store.load_all() if item.profileId == profile_id)
-            copied = NlApiProfile(
-                body.profileId, source.endpoint, source.model, source.backupModel,
-                source.apiCredentialRef, "", source.policy,
-                body.name or f"{source.name or source.profileId} copy", source.protocol,
-                source.providerLabel, source.jsonMode, 1, "",
-            )
-            saved = context.profile_store.save(copied)
+            saved = context.profile_store.copy(profile_id, body.profileId, body.name)
             return _profile_response(saved, credentials=context.credential_store)
-        except StopIteration as exc:
+        except KeyError as exc:
             raise not_found(exc) from exc
         except NlProfileError as exc:
+            if str(exc) == "profile_already_exists":
+                raise conflict(exc) from exc
             raise bad_request(exc) from exc
 
     @router.delete("/api/nl/profiles/{profile_id}")
@@ -284,8 +278,9 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
         try:
             database = StateDatabase.open(context.database_path)
             try:
-                profiles = {item.profileId: item for item in context.profile_store.load_all()}
-                if profile_id in profiles and len(profiles) > 1 and context.profile_store.default_profile_id() != profile_id:
+                default, items = context.profile_store.load_document()
+                profiles = {item.profileId for item in items}
+                if profile_id in profiles and len(profiles) > 1 and default != profile_id:
                     rows = database.connection.execute(
                         "SELECT job_id,status FROM jobs WHERE status NOT IN ('succeeded','succeeded_with_issues','discarded','cancelled_recoverable') "
                         "AND instr(config_json, ?) > 0 ORDER BY job_id LIMIT 50",
@@ -328,6 +323,8 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
     def update_running_nl_api_config(job_id: str, body: _NlApiConfigBody) -> dict[str, object]:
         try:
             return context.pipeline_service.update_nl_api_config(job_id, body.model_dump())
+        except NlProfileRollbackError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         except KeyError as exc:
             raise not_found(exc) from exc
         except PipelineError as exc:
@@ -383,13 +380,10 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
     def manual_nl_retry(job_id: str, body: _NlManualRetryBody) -> dict[str, Any]:
         if not body.confirmed:
             raise bad_request(ValueError("manual NL retry requires explicit confirmation"))
-        released_parent_lock: str | None = None
         try:
-            released_parent_lock = context.release_lock_for_repair(job_id)
-            result = context.repair_service.prepare_manual_nl(
-                job_id, sample_id=body.sampleId, issue_id=body.issueId, confirmed=body.confirmed,
-            )
-            context.pipeline_service.start(result.repairJobId)
+            result = context.start_repair(job_id, lambda report: context.repair_service.prepare_manual_nl(
+                job_id, sample_id=body.sampleId, issue_id=body.issueId, confirmed=body.confirmed, report=report,
+            ))
             return {
                 "jobId": result.repairJobId,
                 "parentJobId": result.parentJobId,
@@ -401,21 +395,16 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
         except KeyError as exc:
             raise not_found(exc) from exc
         except (RepairPreparationError, PipelineError, SchedulerError, ValueError) as exc:
-            if released_parent_lock:
-                context.restore_lock_after_repair_failure(job_id, released_parent_lock)
             raise bad_request(exc) from exc
 
     @router.post("/api/jobs/{job_id}/nl/manual-retry-batch")
     def manual_nl_retry_batch(job_id: str, body: _NlManualRetryBatchBody) -> dict[str, Any]:
         if not body.confirmed:
             raise bad_request(ValueError("manual NL retry requires explicit confirmation"))
-        released_parent_lock: str | None = None
         try:
-            released_parent_lock = context.release_lock_for_repair(job_id)
-            result = context.repair_service.prepare_manual_nl_batch(
-                job_id, issue_ids=body.issueIds, confirmed=body.confirmed,
-            )
-            context.pipeline_service.start(result.repairJobId)
+            result = context.start_repair(job_id, lambda report: context.repair_service.prepare_manual_nl_batch(
+                job_id, issue_ids=body.issueIds, confirmed=body.confirmed, report=report,
+            ))
             return {
                 "jobId": result.repairJobId,
                 "parentJobId": result.parentJobId,
@@ -426,8 +415,6 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
         except KeyError as exc:
             raise not_found(exc) from exc
         except (RepairPreparationError, PipelineError, SchedulerError, ValueError) as exc:
-            if released_parent_lock:
-                context.restore_lock_after_repair_failure(job_id, released_parent_lock)
             raise bad_request(exc) from exc
 
     @router.post("/api/jobs/{job_id}/nl/manual-write")
@@ -435,28 +422,9 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
         if not body.confirmed:
             raise bad_request(ValueError("manual NL write requires explicit confirmation"))
         try:
-            NlManualWriteService.validate_text(body.nl)
-        except ValueError as exc:
-            raise bad_request(exc) from exc
-        released_parent_lock: str | None = None
-        try:
-            released_parent_lock = context.release_lock_for_repair(job_id)
-            result = context.repair_service.prepare_manual_nl(
-                job_id, sample_id=body.sampleId, issue_id=body.issueId, confirmed=body.confirmed, for_manual_write=True,
-            )
-            database = StateDatabase.open(context.database_path)
-            try:
-                target = database.connection.execute(
-                    "SELECT sample_id FROM repair_targets WHERE repair_job_id=?", (result.repairJobId,),
-                ).fetchone()
-                if target is None:
-                    raise RepairPreparationError("manual NL write repair target is missing")
-                NlManualWriteService(database, result.repairJobId).seed(
-                    sample_id=int(target["sample_id"]), issue_id=body.issueId, nl=body.nl, confirmed=body.confirmed,
-                )
-            finally:
-                database.close()
-            context.pipeline_service.start(result.repairJobId)
+            result = context.start_repair(job_id, lambda report: context.repair_service.prepare_manual_nl(
+                job_id, sample_id=body.sampleId, issue_id=body.issueId, confirmed=body.confirmed, report=report, manual_text=body.nl,
+            ))
             return {
                 "jobId": result.repairJobId,
                 "parentJobId": result.parentJobId,
@@ -468,8 +436,6 @@ def build_nl_router(context: ControlPlaneContext) -> APIRouter:
         except KeyError as exc:
             raise not_found(exc) from exc
         except (RepairPreparationError, PipelineError, SchedulerError, ValueError) as exc:
-            if released_parent_lock:
-                context.restore_lock_after_repair_failure(job_id, released_parent_lock)
             raise bad_request(exc) from exc
 
     return router

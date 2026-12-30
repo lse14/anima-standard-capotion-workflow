@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Container, Iterable, Protocol
 
+from anima_dictionary import read_dictionary
+
 from .caption_protocol import (
     CaptionFormatPolicyV1,
     CaptionHelloRequestV1,
@@ -31,11 +33,12 @@ from .contracts import (
     job_config_supports_caption_input_txt_mode,
     sha256_json,
 )
+from .annotation_json import AnnotationTooLargeError
 from .db import StateDatabase
 from .path_safety import PathSafetyError, ensure_within, safe_relative_path
 from .raw_e621 import RawE621Annotation, RawE621JsonError
-from .scheduler import BoundedScheduler, SchedulerError
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
+from .worker_protocol import ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 CAPTION_RUNTIME_ID = "caption-e621"
@@ -139,8 +142,8 @@ def _resource_entrypoint(
 
 def _resource_json(path: Path, field: str, owner: str) -> object:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        value = read_dictionary(path) if field == "entries" else json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise CaptionRunnerFatalError("caption_resource_invalid", f"{owner} {path.name} is unreadable") from exc
     member = value.get(field) if isinstance(value, dict) else None
     if not isinstance(member, (list, dict)) or not member:
@@ -496,7 +499,7 @@ class CaptionRunner:
             return None
         return self.raw_e621_reader(str(row["annotation_key"]))
 
-    def _raw_e621_issue(self, lease: WorkLease, row: sqlite3.Row, error: RawE621JsonError) -> None:
+    def _raw_e621_issue(self, lease: WorkLease, row: sqlite3.Row, error: RawE621JsonError | AnnotationTooLargeError) -> None:
         self.scheduler.fail_with_issue(
             lease,
             SampleIssue(
@@ -546,7 +549,8 @@ class CaptionRunner:
             outcomes = validate_outcomes_for_items(result.outcomes, request.items)
         except CaptionProtocolError as exc:
             raise CaptionRunnerFatalError("caption_protocol_violation", f"caption batch outcome is invalid: {exc}") from exc
-        for (lease, item), outcome in zip(batch, outcomes, strict=True):
+        for (lease, _), outcome in zip(batch, outcomes, strict=True):
+            self._leased_row(lease)
             if isinstance(outcome, CaptionResultV1):
                 if self._hello_result is None or outcome.provider != self._hello_result.provider:
                     raise CaptionRunnerFatalError("caption_protocol_violation", "caption result provider changed after hello")
@@ -555,6 +559,8 @@ class CaptionRunner:
                         "caption_protocol_violation",
                         "caption result contains more tags than the initialized model",
                     )
+        for (lease, item), outcome in zip(batch, outcomes, strict=True):
+            if isinstance(outcome, CaptionResultV1):
                 try:
                     self.result_consumer(item, outcome)
                 except Exception as exc:
@@ -625,7 +631,7 @@ class CaptionRunner:
         active: list[WorkLease] = []
         try:
             job = self.database.get_job(self.job_id)
-            if job["status"] in {"cancelling", "paused"}:
+            if job["status"] in QUEUE_STOP_STATUSES:
                 return self._report(str(job["status"]))
             if job["status"] != "running" or job["current_module_id"] != "caption":
                 raise CaptionRunnerFatalError(
@@ -643,7 +649,7 @@ class CaptionRunner:
             publisher.publish("running")
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return self._report(str(job["status"]))
                 if job["status"] != "running" or job["current_module_id"] != "caption":
                     raise CaptionRunnerFatalError(
@@ -659,6 +665,8 @@ class CaptionRunner:
                 active = batch
                 self.max_resident_leases = max(self.max_resident_leases, len(batch))
                 if not batch:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return self._report(stopped)
                     if self.database.count_module_unsettled(self.job_id, "caption"):
                         raise CaptionRunnerFatalError(
                             "caption_protocol_violation",
@@ -675,7 +683,7 @@ class CaptionRunner:
                 pending: list[tuple[WorkLease, CaptionWorkItemV1]] = []
                 for lease in batch:
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         self._release(active)
                         active = []
                         return self._report(str(job["status"]))
@@ -687,7 +695,7 @@ class CaptionRunner:
                     row = self._leased_row(lease)
                     try:
                         raw_e621 = self._raw_e621_annotation(row)
-                    except RawE621JsonError as exc:
+                    except (RawE621JsonError, AnnotationTooLargeError) as exc:
                         self._raw_e621_issue(lease, row, exc)
                         publisher.publish("running", attempt=lease.attempt)
                         continue
@@ -715,9 +723,11 @@ class CaptionRunner:
                         continue
                     item = self._work_item(lease, row)
                     pending.append((lease, item))
-                if pending:
+                for batch_items in sized_batches(
+                    (encoded_item_bytes(entry[1].to_dict()) + 512, entry) for entry in pending
+                ):
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         self._release(active)
                         active = []
                         return self._report(str(job["status"]))
@@ -731,10 +741,10 @@ class CaptionRunner:
                     self.scheduler.heartbeat(
                         self.job_id,
                         self.worker_instance_id,
-                        [lease.leaseId for lease, _ in pending if lease.leaseId],
+                        [lease.leaseId for lease, _ in batch_items if lease.leaseId],
                     )
-                    self._process_batch(pending)
-                    for lease, _ in pending:
+                    self._process_batch(batch_items)
+                    for lease, _ in batch_items:
                         publisher.publish("running", attempt=lease.attempt)
                 active = []
         except CaptionRunnerFatalError as exc:

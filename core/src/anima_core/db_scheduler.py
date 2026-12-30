@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Callable
 
 from .contracts import (
@@ -17,6 +18,7 @@ from .contracts import (
 from .db_primitives import (
     increment_module_counts,
     repair_target_clause,
+    skip_export_issue,
     upsert_issue,
     validate_page_limit,
 )
@@ -28,6 +30,22 @@ from .state_machine import transition_job, transition_module
 # worker protocol permits a distinct internal lease batch of 1024 items.
 MAX_LEASE_BOUND = 1024
 
+
+@contextlib.contextmanager
+def _lease_step(database: SchedulerDatabaseMixin) -> Iterator[None]:
+    """Keep one lease change atomic both alone and in a publication transaction."""
+    if not database.connection.in_transaction:
+        with database.transaction(immediate=True):
+            yield
+        return
+    database.connection.execute("SAVEPOINT lease_step")
+    try:
+        yield
+    except Exception:
+        database.connection.execute("ROLLBACK TO lease_step")
+        raise
+    finally:
+        database.connection.execute("RELEASE lease_step")
 
 def _complete_leased_sample_with_issue(
     database: Any,
@@ -142,14 +160,18 @@ class SchedulerDatabaseMixin:
             raise ValueError("worker instance id must be a non-empty bounded string")
         with self.transaction(immediate=True):
             job = self.connection.execute(
-                "SELECT status,current_module_id,config_hash FROM jobs WHERE job_id=?", (job_id,)
+                """SELECT j.status,j.current_module_id,j.config_hash,m.status AS module_status
+                     FROM jobs j LEFT JOIN module_summary m
+                       ON m.job_id=j.job_id AND m.module_id=j.current_module_id
+                    WHERE j.job_id=?""", (job_id,)
             ).fetchone()
             if job is None:
                 raise KeyError(f"job does not exist: {job_id}")
             if job["config_hash"] != config_hash:
                 raise ValueError("config hash does not match immutable job configuration")
             expected_job_status = "exporting" if module_id == "export" else "running"
-            if job["status"] != expected_job_status or job["current_module_id"] != module_id:
+            if (job["status"] != expected_job_status or job["current_module_id"] != module_id
+                    or job["module_status"] not in (None, "running")):
                 return []
             active_workers = {
                 str(row[0])
@@ -174,13 +196,13 @@ class SchedulerDatabaseMixin:
             limit = min(limit, capacity)
             repair_clause, repair_parameters = repair_target_clause(self.connection, job_id, module_id)
             rows = list(self.connection.execute(
-                """SELECT s.* FROM samples AS s JOIN sample_state AS st
+                """SELECT st.sample_id FROM sample_state AS st JOIN samples AS s
                    ON st.job_id=s.job_id AND st.sample_id=s.sample_id
-                   WHERE s.job_id=? AND s.in_processing_scope=1
-                      AND (st.current_module_id=? OR (?='caption' AND st.current_module_id IS NULL))
+                   WHERE st.job_id=? AND s.in_processing_scope=1
+                      AND COALESCE(st.current_module_id,'caption')=?
                       AND st.status='pending'""" + repair_clause + """
-                   ORDER BY s.sample_id LIMIT ?""",
-                (job_id, module_id, module_id, *repair_parameters, limit),
+                   ORDER BY st.sample_id LIMIT ?""",
+                (job_id, module_id, *repair_parameters, limit),
             ))
             if not rows:
                 return []
@@ -202,8 +224,8 @@ class SchedulerDatabaseMixin:
                            st.worker_instance_id, st.lease_expires_at
                     FROM samples AS s JOIN sample_state AS st
                       ON st.job_id=s.job_id AND st.sample_id=s.sample_id
-                    WHERE s.job_id=? AND st.sample_id IN ({placeholders})
-                    ORDER BY s.sample_id""",
+                    WHERE st.job_id=? AND st.sample_id IN ({placeholders})
+                    ORDER BY st.sample_id""",
                 (job_id, *(sample_id for sample_id, _ in lease_ids)),
             ))
             return updated
@@ -280,6 +302,7 @@ class SchedulerDatabaseMixin:
                     WHERE job_id=? AND sample_id IN ({placeholders})""",
                 (utc_now(), job_id, *sample_ids),
             )
+            increment_module_counts(self.connection, job_id, "export", skipped=len(sample_ids))
             return sample_ids
 
     def skip_disabled_caption_page(
@@ -311,13 +334,14 @@ class SchedulerDatabaseMixin:
                 f"""UPDATE sample_state
                     SET current_module_id='caption',status='skipped',
                         txt_provenance=CASE
-                          WHEN sample_id IN (
-                            SELECT sample_id FROM samples
-                            WHERE job_id=? AND original_txt_state='nonblank'
+                          WHEN EXISTS (
+                            SELECT 1 FROM samples AS s
+                            WHERE s.job_id=sample_state.job_id AND s.sample_id=sample_state.sample_id
+                              AND s.original_txt_state='nonblank'
                           ) THEN 'original_preserved' ELSE 'missing' END,
                         lease_id=NULL,worker_instance_id=NULL,lease_expires_at=NULL,updated_at=?
                     WHERE job_id=? AND sample_id IN ({placeholders})""",
-                (job_id, utc_now(), job_id, *sample_ids),
+                (utc_now(), job_id, *sample_ids),
             )
             return sample_ids
 
@@ -357,11 +381,12 @@ class SchedulerDatabaseMixin:
             self.connection.execute(
                 f"""UPDATE sample_state SET current_module_id=?,status='skipped',
                     txt_provenance=CASE WHEN txt_provenance='missing' AND EXISTS(
-                        SELECT 1 FROM samples WHERE job_id=? AND sample_id IN ({placeholders})
-                        AND original_txt_state='nonblank') THEN 'original_preserved' ELSE txt_provenance END,
+                        SELECT 1 FROM samples AS s
+                        WHERE s.job_id=sample_state.job_id AND s.sample_id=sample_state.sample_id
+                        AND s.original_txt_state='nonblank') THEN 'original_preserved' ELSE txt_provenance END,
                     lease_id=NULL,worker_instance_id=NULL,lease_expires_at=NULL,updated_at=?
                     WHERE job_id=? AND sample_id IN ({placeholders}) AND status='pending'""",
-                (module_id, job_id, *sample_ids, utc_now(), job_id, *sample_ids),
+                (module_id, utc_now(), job_id, *sample_ids),
             )
             increment_module_counts(self.connection, job_id, module_id, skipped=len(sample_ids))
             return sample_ids
@@ -549,7 +574,7 @@ class SchedulerDatabaseMixin:
             raise ValueError("classify prepared artifact identity is invalid")
         evidence = CountEvidenceV1.from_decision(ClassifyCountDecisionV1.from_dict(count_decision))
         now = utc_now()
-        with self.transaction(immediate=True):
+        with _lease_step(self):
             row = self.connection.execute(
                 """SELECT st.status,st.current_module_id,st.lease_id,
                           st.prepared_artifact_relative_path,st.prepared_artifact_sha256,
@@ -651,7 +676,7 @@ class SchedulerDatabaseMixin:
         txt_provenance: str | None = None,
     ) -> None:
         """Settle a successful lease and its aggregate count in one short transaction."""
-        with self.transaction(immediate=True):
+        with _lease_step(self):
             if module_id == "count_review":
                 decision = self.connection.execute(
                     """SELECT d.status,d.final_count,d.applied_at,st.status AS sample_status
@@ -676,6 +701,11 @@ class SchedulerDatabaseMixin:
                 allowed_statuses=allowed_statuses,
                 txt_provenance=txt_provenance,
             )
+            if module_id == "nl":
+                self.connection.execute(
+                    "DELETE FROM staged_nl WHERE job_id=? AND sample_id=? AND lease_id=?",
+                    (job_id, sample_id, lease_id),
+                )
             if module_id == "count_review":
                 result = self.connection.execute(
                     """UPDATE count_review_decisions SET applied_at=?,updated_at=?
@@ -759,36 +789,8 @@ class SchedulerDatabaseMixin:
         issue: SampleIssue,
     ) -> None:
         """Retain an Export validation failure while omitting its new artifacts."""
-        if (
-            module_id != "export"
-            or issue.jobId != job_id
-            or issue.sampleId != sample_id
-            or issue.moduleId != module_id
-        ):
-            raise ValueError("issue identity does not match the skipped Export lease")
         with self.transaction(immediate=True):
-            previous = self.connection.execute(
-                """SELECT resolved_at FROM issues
-                   WHERE job_id=? AND sample_id=? AND module_id=? AND code=?""",
-                (job_id, sample_id, module_id, issue.code),
-            ).fetchone()
-            result = self.connection.execute(
-                """UPDATE sample_state SET status='skipped',lease_id=NULL,worker_instance_id=NULL,
-                   lease_expires_at=NULL,prepared_artifact_relative_path=NULL,
-                   prepared_artifact_sha256=NULL,updated_at=?
-                   WHERE job_id=? AND sample_id=? AND current_module_id='export'
-                     AND status='leased' AND lease_id=?""",
-                (utc_now(), job_id, sample_id, lease_id),
-            )
-            if result.rowcount != 1:
-                raise ValueError("Export skip does not belong to an active lease")
-            upsert_issue(self.connection, issue)
-            issue_delta = int(previous is None or previous["resolved_at"] is not None)
-            # `failed` reports invalid Export inputs; the sample state is
-            # `skipped` so commit does not expect an artifact for it.
-            increment_module_counts(
-                self.connection, job_id, module_id, failed=1, issues=issue_delta,
-            )
+            skip_export_issue(self.connection, job_id, module_id, sample_id, lease_id, issue)
 
     def return_lease_to_pending(self, job_id: str, sample_id: int, *, lease_id: str) -> None:
         result = self.connection.execute(
@@ -852,8 +854,9 @@ class SchedulerDatabaseMixin:
             paused_at = utc_now()
             summary = self.connection.execute(
                 """UPDATE module_summary
-                      SET status='paused',started_at=COALESCE(started_at,?)
-                    WHERE job_id=? AND module_id=? AND status='running'""",
+                      SET status=CASE WHEN status='pending' THEN status ELSE 'paused' END,
+                          started_at=CASE WHEN status='pending' THEN started_at ELSE COALESCE(started_at,?) END
+                    WHERE job_id=? AND module_id=? AND status IN ('running','pending')""",
                 (paused_at, job_id, module_id),
             )
             if summary.rowcount != 1:
@@ -1042,7 +1045,8 @@ class SchedulerDatabaseMixin:
             ):
                 raise ValueError("paused module state changed before resume")
             summary = self.connection.execute(
-                "UPDATE module_summary SET status='running' WHERE job_id=? AND module_id=? AND status='paused'",
+                """UPDATE module_summary SET status=CASE WHEN status='pending' THEN status ELSE 'running' END
+                   WHERE job_id=? AND module_id=? AND status IN ('paused','pending')""",
                 (job_id, module_id),
             )
             if summary.rowcount != 1:
@@ -1070,18 +1074,14 @@ class SchedulerDatabaseMixin:
             raise ValueError("job is not in a cancellable state")
 
     def abandon_cancellation_work(self, job_id: str) -> int:
-        """Drop the in-flight sample rows a dead process left behind during cancellation.
-
-        A restart has no worker left to finish or release those rows, and
-        `settle_cancellation` only accepts an empty in-flight set, so the job would
-        otherwise stay `cancelling` forever while it still held its dataset claim.
-        """
+        """Return only abandoned worker leases with no recorded side effects."""
         result = self.connection.execute(
             """UPDATE sample_state SET status='pending',lease_id=NULL,worker_instance_id=NULL,
                lease_expires_at=NULL,prepared_artifact_relative_path=NULL,
                prepared_artifact_sha256=NULL,updated_at=?
-               WHERE job_id=? AND status IN ('leased','prepared','request_started','response_staged')""",
-            (utc_now(), job_id),
+               WHERE job_id=? AND status='leased' AND worker_instance_id IS NOT 'token-budget-review'
+                 AND EXISTS (SELECT 1 FROM jobs WHERE job_id=? AND status='cancelling')""",
+            (utc_now(), job_id, job_id),
         )
         return result.rowcount
 

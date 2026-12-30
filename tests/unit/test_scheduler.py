@@ -80,6 +80,81 @@ class SchedulerTests(unittest.TestCase):
             )
             database.set_job_status("job-1", "running", current_module_id=current)
 
+    def test_preserved_txt_provenance_is_per_sample_not_per_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = self._database(Path(temporary), count=3)
+            try:
+                database.connection.execute(
+                    """UPDATE samples SET incremental_preserve=1,
+                       original_txt_state=CASE sample_id WHEN 2 THEN 'nonblank' ELSE 'missing_or_blank' END"""
+                )
+                scheduler = BoundedScheduler(database)
+                scheduler.start_module("job-1", "caption", enabled=True)
+                self.assertEqual(["missing", "original_preserved", "missing"], [
+                    database.get_sample_state("job-1", i)["txt_provenance"] for i in (1, 2, 3)
+                ])
+                self.assertEqual(3, database.module_summary("job-1", "caption")["skipped"])
+            finally:
+                database.close()
+
+    def test_tail_claim_and_heartbeat_do_not_walk_completed_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = self._database(Path(temporary), count=4000, module_batch_size={"caption": 4})
+            try:
+                scheduler = BoundedScheduler(database)
+                scheduler.start_module("job-1", "caption", enabled=True)
+                database.connection.execute(
+                    "UPDATE sample_state SET current_module_id='caption', status='completed' WHERE sample_id<=3994"
+                )
+                database.connection.execute("UPDATE samples SET in_processing_scope=0 WHERE sample_id=3995")
+                config_hash = database.get_job("job-1")["config_hash"]
+                steps = 0
+
+                def tick():
+                    nonlocal steps
+                    steps += 100
+                    return 0
+
+                database.connection.set_progress_handler(tick, 100)
+                leases = scheduler.claim_batch("job-1", "caption", "worker", config_hash)
+                self.assertEqual([3996, 3997, 3998, 3999], [lease.sampleId for lease in leases])
+                self.assertEqual(4, scheduler.heartbeat("job-1", "worker", [lease.leaseId for lease in leases]))
+                self.assertEqual(4, database.count_in_flight("job-1"))
+                scheduler.release_unstarted(leases[0])
+                retry = scheduler.claim_batch("job-1", "caption", "worker", config_hash)
+                self.assertEqual([3996], [lease.sampleId for lease in retry])
+                # SQLite VM work, independent of machine speed or disk flush times.
+                self.assertLess(steps, 15_000)
+            finally:
+                database.close()
+
+    def test_ignored_images_do_not_stay_at_the_head_of_the_pending_index(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = self._database(root, count=0, module_batch_size={"caption": 4})
+            try:
+                samples = _samples(4000)
+                for sample in samples[:-5]:
+                    sample["in_processing_scope"] = False
+                database.insert_samples("job-1", samples)
+                scheduler = BoundedScheduler(database)
+                scheduler.start_module("job-1", "caption", enabled=True)
+                steps = 0
+
+                def tick():
+                    nonlocal steps
+                    steps += 100
+                    return 0
+
+                database.connection.set_progress_handler(tick, 100)
+                leases = scheduler.claim_batch("job-1", "caption", "w", database.get_job("job-1")["config_hash"])
+                database.connection.set_progress_handler(None, 0)
+                self.assertEqual([3996, 3997, 3998, 3999], [r.sampleId for r in leases])
+                self.assertLess(steps, 15_000)
+                self.assertEqual(5, database.module_summary("job-1", "caption")["total"])
+            finally:
+                database.close()
+
     def test_caption_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = self._database(Path(temporary), module_batch_size={"caption": 64})

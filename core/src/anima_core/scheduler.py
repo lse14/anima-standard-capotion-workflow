@@ -4,7 +4,8 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from functools import partial
+from typing import Callable, Iterator
 
 from . import PROTOCOL_VERSION
 from .contracts import (
@@ -21,6 +22,15 @@ from .state_machine import transition_module
 
 
 FINAL_MODULE_STATUSES = frozenset({"completed", "completed_with_issues", "skipped", "skipped_not_available"})
+QUEUE_STOP_STATUSES = frozenset({"paused", "cancelling", "cancelled_recoverable"})
+
+
+def queue_stop_status(database: StateDatabase, job_id: str) -> str | None:
+    """An empty atomic claim may be a concurrent stop, not a broken queue."""
+    status = str(database.get_job(job_id)["status"])
+    return status if status in QUEUE_STOP_STATUSES else None
+
+
 _MODULE_BATCH_CONFIG_KEYS = {
     "caption": "caption",
     "classify": "classify",
@@ -78,6 +88,7 @@ class BoundedScheduler:
             raise ValueError("lease_seconds must be between 5 and 3600")
         self.database = database
         self.lease_seconds = lease_seconds
+        self.claim_gate: Callable[[], str | None] | None = None
         self.lease_id_factory = lease_id_factory or (lambda: uuid.uuid4().hex)
 
     def nl_queue_limit(self, concurrency: int) -> int:
@@ -193,124 +204,99 @@ class BoundedScheduler:
     ) -> str:
         job = self.database.get_job(job_id)
         self._require_v10_config(job)
-        allowed_job_states = {"ready", "running", "paused", "reviewing", "exporting"}
-        if module_id == "caption":
-            allowed_job_states.add("preparing_workspace")
-        if job["status"] not in allowed_job_states:
-            raise SchedulerError(f"job state {job['status']} cannot start a module")
-        self._assert_module_order(job_id, module_id)
-        if module_id not in {
-            "caption", "classify", "replace", "ocr", "nl", "count_review",
-            "dropout", "token_budget", "export",
-        }:
+        if module_id not in MODULE_QUEUE_LIMITS:
             raise SchedulerError(f"unknown module:{module_id}")
-        availability = "pending" if enabled or module_id == "export" else "skipped"
+        enabled = enabled or module_id == "export"
+        active = "exporting" if module_id == "export" else "running"
+        allowed = {"ready", "running", "reviewing", "exporting"}
+        if module_id == "caption":
+            allowed.add("preparing_workspace")
+
+        # Counting an entire scope must not hold the write lock. Publish the
+        # new cursor and the pending summary together before touching any page.
         try:
-            summary = self.database.module_summary(job_id, module_id)
+            total = int(self.database.module_summary(job_id, module_id)["total"])
         except KeyError:
             total = self.database.count_module_samples(job_id, module_id)
+        with self.database.transaction(immediate=True):
+            current = self.database.get_job(job_id)
+            if current["status"] in {"paused", "cancelling", "cancelled_recoverable"}:
+                return str(current["status"])
+            if current["status"] not in allowed:
+                raise SchedulerError(f"job state {current['status']} cannot start a module")
+            if current["config_hash"] != job["config_hash"] or current["config_json"] != job["config_json"]:
+                raise SchedulerError("frozen JobConfig changed before module initialization")
+            self._assert_module_order(job_id, module_id)
             self.database.initialize_module_summary(job_id, module_id, total=total)
             summary = self.database.module_summary(job_id, module_id)
-        else:
-            total = int(summary["total"])
-        if summary["status"] == "paused":
-            self.database.start_prepaused_module(
-                job_id,
-                module_id,
-                resume_status="exporting" if module_id == "export" else "running",
-            )
+            status = str(summary["status"])
+            if status in FINAL_MODULE_STATUSES:
+                return status
+            if status == "running":
+                if current["current_module_id"] == module_id and current["status"] == active:
+                    return "running"
+                raise SchedulerError("only the persisted active module can be resumed")
+            if status != "paused":
+                transition_module(status, "running" if enabled else "skipped", module_id=module_id)
+                self.database.set_job_status(job_id, active, current_module_id=module_id)
+        if status == "paused":
+            self.database.start_prepaused_module(job_id, module_id, resume_status=active)
             return "paused"
-        # A crash between finish_module() and the next start_module() leaves the
-        # module in a terminal state while the job still points at it. Report that
-        # state instead of asking the state machine for an illegal re-transition.
-        if summary["status"] in FINAL_MODULE_STATUSES:
-            return str(summary["status"])
-        if summary["status"] == "running":
-            expected_job_status = "exporting" if module_id == "export" else "running"
-            if job["current_module_id"] == module_id and job["status"] == expected_job_status:
-                # Recovery must retain already completed samples rather than reset the module queue.
-                return "running"
-            raise SchedulerError("only the persisted active module can be resumed")
-        if availability == "skipped_not_available":
-            transition_module(summary["status"], availability, module_id=module_id)
-            self.database.set_module_summary(job_id, module_id, status=availability, skipped=total, finished=True)
-            if job["status"] == "preparing_workspace":
-                self.database.set_job_status(job_id, "running", current_module_id=module_id)
-            return availability
-        if availability == "skipped":
-            transition_module(summary["status"], availability, module_id=module_id)
+
+        # Each step advances only eligible rows. Replaying a partial step
+        # leaves settled rows, attempts and per-page counters intact.
+        for step, limit in self._queue_steps(job_id, module_id, enabled):
+            cursor = None
+            while True:
+                stopped = self._initialization_stop(job_id, module_id, active)
+                if stopped:
+                    return stopped
+                page = step(after_sample_id=cursor, limit=limit)
+                if not page:
+                    break
+                cursor = page[-1]
+
+        skipped = self.database.count_module_samples(job_id, module_id, skipped=True) if enabled else total
+        result = "running" if enabled else "skipped"
+        with self.database.transaction(immediate=True):
+            stopped = self._initialization_stop(job_id, module_id, active)
+            if stopped:
+                return stopped
+            if self.database.module_summary(job_id, module_id)["status"] != "pending":
+                raise SchedulerError("module queue changed during initialization")
+            self.database.set_module_summary(job_id, module_id, status=result, skipped=skipped, finished=not enabled)
+        return result
+
+    def _initialization_stop(self, job_id: str, module_id: ModuleId, active: str) -> str | None:
+        job = self.database.get_job(job_id)
+        if job["status"] in {"paused", "cancelling", "cancelled_recoverable"}:
+            return str(job["status"])
+        if job["status"] != active or job["current_module_id"] != module_id:
+            raise SchedulerError("task changed during module initialization")
+        return None
+
+    def _queue_steps(
+        self, job_id: str, module_id: ModuleId, enabled: bool,
+    ) -> Iterator[tuple[Callable[..., list[int]], int]]:
+        if not enabled:
             if module_id == "caption":
-                cursor: int | None = None
-                while True:
-                    page = self.database.skip_disabled_caption_page(
-                        job_id,
-                        after_sample_id=cursor,
-                        limit=MAX_PAGE_SIZE,
-                    )
-                    if not page:
-                        break
-                    cursor = page[-1]
+                yield partial(self.database.skip_disabled_caption_page, job_id), MAX_PAGE_SIZE
             elif module_id == "nl":
-                cursor = None
-                while True:
-                    page = self.database.record_nl_disabled_observations_page(
-                        job_id, after_sample_id=cursor, limit=500
-                    )
-                    if not page:
-                        break
-                    cursor = page[-1]
-            self.database.set_module_summary(job_id, module_id, status=availability, skipped=total, finished=True)
-            if job["status"] == "preparing_workspace":
-                self.database.set_job_status(job_id, "running", current_module_id=module_id)
-            return availability
-        transition_module(summary["status"], "running", module_id=module_id)
+                yield partial(self.database.record_nl_disabled_observations_page, job_id), 500
+            return
         if module_id == "export":
-            # Samples that failed before Export never reach it on their own.
-            # Record them as explicit export skips so the module can complete and
-            # the commit projection stops expecting artifacts they cannot have.
-            cursor: int | None = None
-            skipped_failures = 0
-            while True:
-                page = self.database.skip_failed_samples_for_export_page(
-                    job_id, after_sample_id=cursor, limit=MAX_PAGE_SIZE
-                )
-                if not page:
-                    break
-                skipped_failures += len(page)
-                cursor = page[-1]
-            if skipped_failures:
-                self.database.increment_module_counts(job_id, "export", skipped=skipped_failures)
-        # A page-at-a-time reset is required for all modules after their
-        # predecessor. Caption starts from the initial NULL module state.
+            yield partial(self.database.skip_failed_samples_for_export_page, job_id), MAX_PAGE_SIZE
         if module_id != "caption":
-            cursor: int | None = None
-            while True:
-                page = self.database.reset_next_module_page(job_id, module_id, after_sample_id=cursor, limit=MAX_PAGE_SIZE)
-                if not page:
-                    break
-                cursor = page[-1]
-        # The preflight decision is shared by every module, including Export.
-        # Export still commits the baseline directory, but preserved samples
-        # must not acquire an Export worker lease or hit its Token Budget gate.
-        cursor = None
-        while True:
-            page = self.database.skip_incremental_preserved_page(
-                job_id, module_id, after_sample_id=cursor, limit=MAX_PAGE_SIZE,
-            )
-            if not page:
-                break
-            cursor = page[-1]
-        self.database.set_module_summary(job_id, module_id, status="running")
-        self.database.set_job_status(
-            job_id, "exporting" if module_id == "export" else "running", current_module_id=module_id
-        )
-        return "running"
+            yield partial(self.database.reset_next_module_page, job_id, module_id), MAX_PAGE_SIZE
+        yield partial(self.database.skip_incremental_preserved_page, job_id, module_id), MAX_PAGE_SIZE
 
     def reclaim_expired_leases(self, job_id: str) -> int:
         """Return leases whose holder stopped heart-beating before a new claim."""
         return self.database.return_expired_leases(job_id, _expires_at(0))
 
     def claim_batch(self, job_id: str, module_id: ModuleId, worker_instance_id: str, config_hash: str, *, limit: int | None = None) -> list[WorkLease]:
+        if self.claim_gate is not None and self.claim_gate():
+            return []
         job = self.database.get_job(job_id)
         expected_job_status = "exporting" if module_id == "export" else "running"
         if job["status"] != expected_job_status or job["current_module_id"] != module_id:
@@ -448,7 +434,7 @@ class BoundedScheduler:
             job = self.database.get_job(job_id)
             if job["current_module_id"] != module_id:
                 raise SchedulerError("only the current module can be finished")
-            if job["status"] in {"paused", "cancelling"}:
+            if job["status"] in QUEUE_STOP_STATUSES:
                 return str(job["status"])
             expected_status = "exporting" if module_id == "export" else "running"
             if job["status"] != expected_status:
@@ -527,6 +513,7 @@ class BoundedScheduler:
         verify_source_fingerprints: Callable[[], bool],
         commit_prepared: Callable[[str, int, str, str], bool | str],
         commit_response_staged: Callable[[str, int, str], bool] | None = None,
+        before_settlement: Callable[[], None] | None = None,
     ) -> RecoveryReport:
         if not confirmed:
             raise SchedulerError("manual confirmation is required before recovery")
@@ -539,6 +526,8 @@ class BoundedScheduler:
             raise SchedulerError("worker protocol version no longer matches")
         if not verify_source_fingerprints():
             raise SchedulerError("source file fingerprints no longer match the immutable manifest")
+        if before_settlement is not None:
+            before_settlement()
         returned = 0
         committed = 0
         repeated = 0
@@ -557,11 +546,9 @@ class BoundedScheduler:
                 elif status == "prepared":
                     path = row["prepared_artifact_relative_path"]
                     digest = row["prepared_artifact_sha256"]
-                    result = (
-                        commit_prepared(job_id, sample_id, path, digest)
-                        if isinstance(path, str) and isinstance(digest, str)
-                        else False
-                    )
+                    if not isinstance(path, str) or not isinstance(digest, str):
+                        raise SchedulerError("prepared sample has no recovery metadata")
+                    result = commit_prepared(job_id, sample_id, path, digest)
                     if result == "settled":
                         committed += 1
                     elif result is True:
@@ -574,6 +561,8 @@ class BoundedScheduler:
                             txt_provenance="module1_written" if row["current_module_id"] == "caption" else None,
                         )
                         committed += 1
+                    elif result == "api_pending":
+                        api_pending += 1
                     else:
                         self.database.return_lease_to_pending(job_id, sample_id, lease_id=row["lease_id"])
                         repeated += 1

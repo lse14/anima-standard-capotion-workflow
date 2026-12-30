@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -157,8 +156,7 @@ class ModuleBatchingSchedulerTests(unittest.TestCase):
             database = StateDatabase.open(database_path)
             database.insert_job(_job_row("job-v10", root, config, sample_count=0, status="preparing_workspace"))
             database.close()
-            service = object.__new__(PipelineService)
-            service.database_path = database_path
+            service = PipelineService(database_path)
 
             with patch("anima_core.pipeline.BoundedScheduler") as scheduler_type:
                 scheduler_type.return_value.start_module.side_effect = PipelineError("scheduler reached")
@@ -166,13 +164,6 @@ class ModuleBatchingSchedulerTests(unittest.TestCase):
                     service._run("job-v10")
 
     def test_pipeline_rejects_legacy_config_before_creating_a_worker_thread(self) -> None:
-        class NoopThread:
-            def __init__(self, *_args: object, **_kwargs: object) -> None:
-                pass
-
-            def start(self) -> None:
-                pass
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = JobConfig(
@@ -183,14 +174,11 @@ class ModuleBatchingSchedulerTests(unittest.TestCase):
             database = StateDatabase.open(database_path)
             database.insert_job(_job_row("job-v9", root, config, sample_count=0, status="preparing_workspace"))
             database.close()
-            service = object.__new__(PipelineService)
-            service.database_path = database_path
-            service._lock = threading.Lock()
-            service._threads = {}
-
-            with patch("anima_core.pipeline.threading.Thread", NoopThread):
+            service = PipelineService(database_path)
+            with patch("anima_core.pipeline.threading.Thread") as thread:
                 with self.assertRaisesRegex(PipelineError, "legacy JobConfig|v10"):
                     service.start("job-v9")
+                thread.assert_not_called()
 
     def test_repair_row_copies_the_parent_frozen_v10_batch_map(self) -> None:
         root = Path(tempfile.gettempdir()) / "anima-module-batching-repair"

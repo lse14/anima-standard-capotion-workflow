@@ -5,9 +5,11 @@ import datetime as dt
 import email.utils
 import ipaddress
 import json
+import os
 import random
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,6 +25,7 @@ from .prompt_resources import (
     load_v4_fragments,
 )
 from .validation import (
+    MAX_RESPONSE_BODY_BYTES,
     NL_IMAGE_NOT_RECEIVED,
     NlValidationError,
     validate_completion_response,
@@ -85,8 +88,7 @@ class NlWorker:
     client: httpx.AsyncClient | None = None
     cancelled: bool = False
     _attempts_remaining: int = 0
-    _attempt_lock: asyncio.Lock | None = None
-    _rpm_times: list[float] | None = None
+    _rpm_times: deque[float] = field(default_factory=deque)
     _rpm_lock: asyncio.Lock | None = None
 
     async def initialize(self, payload: object) -> dict[str, object]:
@@ -202,29 +204,32 @@ class NlWorker:
         user_content = content if item.imagePath is not None else item.jsonContext
         return [{"role": "system", "content": system_prompt}, {"role": "user", "content": self._user_content(item, user_content)}]
 
-    async def _take_attempt(self) -> bool:
-        assert self._attempt_lock is not None
-        async with self._attempt_lock:
-            if self.cancelled or self._attempts_remaining <= 0:
-                return False
-            self._attempts_remaining -= 1
-            return True
-
-    async def _wait_rpm(self) -> bool:
-        assert self.hello is not None and self._rpm_times is not None and self._rpm_lock is not None
+    async def _wait_rpm(self, *, reserve_attempt: bool = False) -> bool:
+        assert self.hello is not None and self._rpm_lock is not None
         rpm = self.hello.policy.maxRequestsPerMinute
-        if rpm == "unlimited":
-            return not self.cancelled
         while not self.cancelled:
             async with self._rpm_lock:
+                if self.cancelled or (reserve_attempt and self._attempts_remaining <= 0):
+                    return False
                 now = time.monotonic()
-                self._rpm_times[:] = [then for then in self._rpm_times if now - then < 60.0]
-                if len(self._rpm_times) < rpm:
-                    self._rpm_times.append(now)
+                while self._rpm_times and now - self._rpm_times[0] >= 60.0:
+                    self._rpm_times.popleft()
+                if rpm == "unlimited" or len(self._rpm_times) < rpm:
+                    # Debit both limits in one step. An exhausted page never consumes a future RPM slot.
+                    if reserve_attempt:
+                        self._attempts_remaining -= 1
+                    if rpm != "unlimited":
+                        self._rpm_times.append(now)
                     return True
                 delay = max(0.01, 60.0 - (now - self._rpm_times[0]))
             await asyncio.sleep(min(delay, 0.25))
         return False
+
+    async def _retry_wait(self, seconds: float) -> None:
+        while seconds > 0 and not self.cancelled and self._attempts_remaining > 0:
+            interval = min(seconds, 0.25)
+            await asyncio.sleep(interval)
+            seconds -= interval
 
     @staticmethod
     def _retry_delay(value: str | None, attempt: int) -> float:
@@ -244,7 +249,29 @@ class NlWorker:
                     pass
         return min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0.0, 0.25)
 
-    async def _request(self, item: NlWorkItemV1) -> dict[str, Any]:
+    async def _post(self, request: dict[str, object]) -> tuple[int, str | None, bytes]:
+        assert self.hello is not None and self.client is not None
+        headers = {
+            "Authorization": f"Bearer {self.hello.apiKey}",
+            "User-Agent": USER_AGENT,
+            "Accept-Encoding": "identity",
+        }
+        async with self.client.stream("POST", self.hello.endpoint, headers=headers, json=request) as response:
+            if not 200 <= response.status_code < 300:
+                return response.status_code, response.headers.get("Retry-After"), b""
+            # Keep httpx from expanding an arbitrarily large compressed response in memory.
+            if response.headers.get("Content-Encoding", "identity").strip().lower() not in {"identity", ""}:
+                raise NlValidationError("API response encoding is unsupported")
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > MAX_RESPONSE_BODY_BYTES:
+                    raise NlValidationError("API response exceeds 1 MiB")
+                body.extend(chunk)
+            return response.status_code, None, bytes(body)
+
+    async def _request(
+        self, item: NlWorkItemV1, decode: asyncio.Semaphore, source: asyncio.Lock,
+    ) -> dict[str, Any]:
         assert self.hello is not None and self.client is not None
         last_message = "request failed"
         attempts_used = 0
@@ -256,8 +283,13 @@ class NlWorker:
                 retriable=False,
             )
         try:
-            # F23: a single unreadable or oversized image must fail only its own sample.
-            messages = self._messages(item)
+            # A repeated source cannot occupy both lanes. Release these before waiting on HTTP.
+            async with source, decode:
+                if self.cancelled:
+                    return process_issue(item, "nl_cancelled", "NL request was cancelled before start", retriable=True)
+                if self._attempts_remaining <= 0:
+                    return process_issue(item, "nl_budget_exhausted", "HTTP attempt budget is exhausted", retriable=True)
+                messages = await asyncio.to_thread(self._messages, item)
         except NlImageError as exc:
             return process_issue(item, "nl_image_invalid", str(exc), retriable=False)
         models = [(self.hello.model, self.hello.policy.mainAttempts)]
@@ -270,11 +302,9 @@ class NlWorker:
             format_retry_pending = False
             transport_attempts = attempts + (RECOVERY_ATTEMPTS if legacy_recovery else 0)
             while attempt < transport_attempts or format_retry_pending:
-                if self.cancelled:
-                    return process_issue(item, "nl_cancelled", "NL request was cancelled before start", retriable=True, http_attempts=attempts_used)
-                if not await self._wait_rpm():
-                    return process_issue(item, "nl_cancelled", "NL request was cancelled before start", retriable=True, http_attempts=attempts_used)
-                if not await self._take_attempt():
+                if not await self._wait_rpm(reserve_attempt=True):
+                    if self.cancelled:
+                        return process_issue(item, "nl_cancelled", "NL request was cancelled before start", retriable=True, http_attempts=attempts_used)
                     return process_issue(item, "nl_budget_exhausted", "HTTP attempt budget is exhausted", retriable=True, http_attempts=attempts_used)
                 attempts_used += 1
                 if format_retry_pending:
@@ -283,29 +313,28 @@ class NlWorker:
                     request_body: dict[str, object] = {"model": model, "temperature": self.hello.policy.temperature, "top_p": self.hello.policy.topP, "max_tokens": self.hello.policy.maxTokens, "messages": messages}
                     if self.hello.jsonMode == "json_object":
                         request_body["response_format"] = {"type": "json_object"}
-                    response = await self.client.post(self.hello.endpoint, headers={"Authorization": f"Bearer {self.hello.apiKey}", "User-Agent": USER_AGENT}, json=request_body)
-                    if response.status_code in {401, 403}:
-                        return process_issue(item, "nl_auth_failed", f"API returned HTTP {response.status_code}", retriable=False, http_attempts=attempts_used)
-                    if response.status_code not in RETRIABLE_STATUSES and response.status_code >= 400:
-                        return process_issue(item, "nl_api_rejected", f"API returned HTTP {response.status_code}", retriable=False, http_attempts=attempts_used)
-                    if response.status_code in RETRIABLE_STATUSES:
-                        last_message = f"API returned HTTP {response.status_code}"
-                        retry_after = response.headers.get("Retry-After")
+                    status, retry_after, body = await self._post(request_body)
+                    if status in {401, 403}:
+                        return process_issue(item, "nl_auth_failed", f"API returned HTTP {status}", retriable=False, http_attempts=attempts_used)
+                    if status not in RETRIABLE_STATUSES and not 200 <= status < 300:
+                        return process_issue(item, "nl_api_rejected", f"API returned HTTP {status}", retriable=False, http_attempts=attempts_used)
+                    if status in RETRIABLE_STATUSES:
+                        last_message = f"API returned HTTP {status}"
                         delay = self._retry_delay(retry_after, attempt)
                         if attempt + 1 < transport_attempts and not self.cancelled:
-                            await asyncio.sleep(delay)
+                            await self._retry_wait(delay)
                             attempt += 1
                             continue
                         break
                     moss: dict[str, object] | None = None
                     if self.hello.responseProtocol == "nl-moss-v1":
-                        moss, request_id, usage = validate_completion_response_moss(response.content)
+                        moss, request_id, usage = validate_completion_response_moss(body)
                         nl = None
                         observation = None
                     elif self.hello.responseProtocol == "nl-count-v2":
-                        nl, observation, request_id, usage = validate_completion_response_v2(response.content)
+                        nl, observation, request_id, usage = validate_completion_response_v2(body)
                     else:
-                        nl, request_id, usage = validate_completion_response(response.content)
+                        nl, request_id, usage = validate_completion_response(body)
                         observation = None
                     if nl == NL_IMAGE_NOT_RECEIVED:
                         return process_issue(
@@ -327,7 +356,7 @@ class NlWorker:
                 except (httpx.TransportError, httpx.TimeoutException) as exc:
                     last_message = f"network failure: {type(exc).__name__}"
                     if attempt + 1 < transport_attempts and not self.cancelled:
-                        await asyncio.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                        await self._retry_wait(min(8.0, 0.5 * (2 ** attempt)))
                         attempt += 1
                         continue
                 except NlImageError as exc:
@@ -340,6 +369,11 @@ class NlWorker:
                         continue
                     code = "nl_response_format_invalid" if self.hello.providerLabel else "nl_response_invalid"
                     return process_issue(item, code, last_message, retriable=False, http_attempts=attempts_used)
+                except Exception as exc:
+                    return process_issue(
+                        item, "nl_processing_failed", f"unexpected NL failure: {type(exc).__name__}",
+                        retriable=False, http_attempts=attempts_used,
+                    )
                 attempt += 1
         return process_issue(item, "nl_api_unavailable", last_message, retriable=False, http_attempts=attempts_used)
 
@@ -357,17 +391,16 @@ class NlWorker:
         if self.hello.promptVersion == MOSS_PROMPT_VERSION and any(item.captionPreset not in {"moss-general", "moss-style", "moss-character"} for item in items):
             raise NlWorkerError("nl_protocol_violation", "MOSS work item preset family does not match hello")
         semaphore = asyncio.Semaphore(self.hello.policy.concurrency)
+        decode = asyncio.Semaphore(2 if http_attempt_allowance >= len(items) else 1)
+        sources: dict[str, asyncio.Lock] = {}
         self._attempts_remaining = http_attempt_allowance
-        self._attempt_lock = asyncio.Lock()
-        # F26: the RPM window spans the whole worker lifetime, not a single batch.
-        if self._rpm_times is None:
-            self._rpm_times = []
         if self._rpm_lock is None:
             self._rpm_lock = asyncio.Lock()
 
         async def guarded(item: NlWorkItemV1) -> dict[str, Any]:
             async with semaphore:
-                return await self._request(item)
+                source = sources.setdefault(os.path.normcase(item.imagePath or ""), asyncio.Lock())
+                return await self._request(item, decode, source)
 
         results = await asyncio.gather(*(guarded(item) for item in items), return_exceptions=True)
         outcomes: list[dict[str, Any]] = []

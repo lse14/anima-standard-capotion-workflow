@@ -3,12 +3,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .annotation_json import MAX_NL_BYTES
 from .count_review_protocol import CountObservationV1, CountReviewProtocolError
 from .moss_sidecar import MossSidecarError, serialize_moss_json as _serialize_moss_json, validate_moss_json as _validate_moss_json
 from .path_safety import PathSafetyError, safe_relative_path
 
 
-MAX_NL_BYTES = 16_384
 REFUSAL_SNIPPETS = (
     "no image was provided", "i cannot analyze images", "i can't analyze images",
     "i cannot assist with that", "i can't assist with that", "i cannot help with that",
@@ -33,6 +33,46 @@ REFUSAL_PATTERN = re.compile("|".join((
 
 class NlProtocolError(ValueError):
     pass
+
+
+# Only locally defined diagnostics may reach history. Provider text can include
+# credentials, request bodies and inline images, even when the size looks safe.
+_ISSUE_CODES = frozenset({
+    "nl_api_rejected", "nl_api_unavailable", "nl_auth_failed", "nl_budget_exhausted",
+    "nl_cancelled", "nl_image_invalid", "nl_image_missing", "nl_image_not_received",
+    "nl_processing_failed", "nl_response_format_invalid", "nl_response_invalid",
+})
+_ISSUE_REASONS = frozenset({
+    "NL API request requires a local image", "NL request was cancelled before start",
+    "HTTP attempt budget is exhausted", "model reported that the image was not received",
+    "image cannot be decoded and encoded", "encoded image exceeds 12 MiB",
+    "API content array must contain text items only", "API content is not text",
+    "API response contains a duplicate JSON key", "API response encoding is unsupported",
+    "API response exceeds 1 MiB", "API response finish reason is invalid or truncated",
+    "API response has no choices", "API response is not UTF-8 JSON",
+    "image-not-received sentinel must be exact", "NL appears truncated",
+    "NL contains a refusal or moderation response", "NL has unclosed punctuation",
+    "NL is empty or exceeds its limit", "NL must be text",
+    "structured NL response contains a duplicate key", "structured NL response contains a non-finite number",
+    "structured NL response is not a JSON object", "MOSS borders are invalid",
+    "MOSS caption fields are invalid", "MOSS response contains invalid Unicode",
+    "MOSS response exceeds its limit", "MOSS response fields are invalid", "MOSS watermark is invalid",
+})
+_ISSUE_TEMPLATE = re.compile(
+    r"API returned HTTP [1-5][0-9]{2}"
+    r"|network failure: (?:(?:Read|Write|Connect|Pool)Timeout|TimeoutException|"
+    r"(?:Network|Read|Write|Connect|Close|Proxy|LocalProtocol|RemoteProtocol|Transport)Error|UnsupportedProtocol)"
+    r"|MOSS watermark\[[0-9]{1,4}\](?:\.box_2d)? is invalid"
+    r"|MOSS (?:caption\.(?:short|medium|long)|watermark\[[0-9]{1,4}\]\.label) is empty or exceeds its limit"
+)
+
+
+def _safe_issue_reason(code: str, message: str) -> str:
+    if code not in _ISSUE_CODES:
+        raise NlProtocolError("NL issue code is invalid")
+    if len(message) <= 128 and (message in _ISSUE_REASONS or _ISSUE_TEMPLATE.fullmatch(message)):
+        return message
+    return f"NL request failed ({code})"
 
 
 def validate_nl(value: object) -> str:
@@ -144,7 +184,7 @@ def parse_outcomes(
                 raise NlProtocolError("NL issue fields are invalid")
             outcomes.append(NlOutcomeV1(
                 item["sampleId"], item["leaseId"], item["relativeImagePath"],
-                None, item["code"], item["retriable"], item["httpAttempts"], None, item["message"], None,
+                None, item["code"], item["retriable"], item["httpAttempts"], None, _safe_issue_reason(item["code"], item["message"]), None,
             ))
         else:
             raise NlProtocolError("NL outcome type is invalid")

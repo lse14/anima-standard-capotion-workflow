@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -41,6 +42,76 @@ def _count_evidence(value: str = "solo") -> CountEvidenceV1:
 
 
 class RepairPreparationTests(unittest.TestCase):
+    def test_repair_children_do_not_expand_and_group_every_target_during_each_poll(self):
+        from contextlib import closing
+        from tests.unit.test_scheduler import _job
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with closing(StateDatabase.open(root / "state.db")) as db:
+                for name in ("parent", "empty", "other", "small", "large"):
+                    db.insert_job(_job(name, root))
+                for name in ("empty", "small", "large"):
+                    db.create_repair_link(name, "parent")
+                db.connection.execute(
+                    """WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 2000)
+                       INSERT INTO repair_targets(repair_job_id,sample_id,repair_start_module)
+                       SELECT 'large', i, 'nl' FROM ids"""
+                )
+                db.connection.execute("INSERT INTO repair_targets VALUES ('small',12,'ocr')")
+                steps = 0
+
+                def measure():
+                    nonlocal steps
+                    steps += 100
+                    return 0
+
+                db.connection.set_progress_handler(measure, 100)
+                try:
+                    children = db.repair_children("parent")
+                finally:
+                    db.connection.set_progress_handler(None, 0)
+                self.assertEqual([("small", 1), ("large", 2000), ("empty", 0)],
+                                 [(row["job_id"], row["target_count"]) for row in children])
+                self.assertEqual([], db.repair_children("other"))
+                self.assertLess(steps, 20000, "snapshot expands every repair target into a separate group input")
+
+    def test_repair_manifest_uses_short_sql_pages_and_keeps_sparse_ids_with_clean_state(self):
+        from contextlib import closing
+        from tests.unit.test_scheduler import _job, _samples
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with closing(StateDatabase.open(root / "state.db")) as db:
+                db.insert_job(dict(_job("parent", root), sample_count=1003))
+                db.insert_job(_job("child", root))
+                samples = _samples(1003)
+                for row in samples:
+                    row["sample_id"] *= 2
+                samples[501].update(in_processing_scope=False)
+                samples[-1].update(image_file_id="vol:id", image_size=300, image_mtime_ns=12345,
+                                   original_json_sha256="e" * 64, original_txt_sha256="d" * 64)
+                db.insert_samples("parent", samples)
+                db.connection.execute("UPDATE samples SET incremental_preserve=1,incremental_preserve_reason='original'")
+                db.connection.execute("UPDATE sample_state SET status='completed',attempt=1,current_module_id='export'")
+                commits = []
+                db.connection.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
+                try:
+                    with patch.object(db, "page_samples", side_effect=AssertionError("decoded parent rows in Python")):
+                        self.assertEqual(1003, RepairPreparationService._copy_parent_manifest(db, "parent", "child"))
+                finally:
+                    db.connection.set_trace_callback(None)
+                self.assertGreaterEqual(len(commits), 3)
+                self.assertLessEqual(len(commits), 5)
+                self.assertEqual(1003, int(db.get_job("child")["sample_count"]))
+                self.assertEqual("skipped", db.get_sample_state("child", 1004)["status"])
+                self.assertEqual(1002, db.count_processing_samples("child"))
+                last = db.get_sample_with_state("child", 2006)
+                self.assertEqual(("pending", 0, None, "missing"),
+                                 tuple(last[key] for key in ("status", "attempt", "current_module_id", "txt_provenance")))
+                for key, expected in samples[-1].items():
+                    self.assertEqual(expected, last[key], key)
+                self.assertEqual((0, None), (last["incremental_preserve"], last["incremental_preserve_reason"]))
+                self.assertIsNone(db.connection.execute("PRAGMA foreign_key_check").fetchone())
+
     def test_repair_inherits_parent_annotations_for_target_samples(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -202,11 +273,15 @@ class RepairPreparationTests(unittest.TestCase):
                 repair_job_id = repair.prepare(parent_id).repairJobId
                 pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
                 try:
-                    pipeline.start(repair_job_id)
-                    for _ in range(500):
-                        if not pipeline.is_running(repair_job_id):
-                            break
-                        time.sleep(0.01)
+                    original = StateDatabase.resolve_repaired_parent_issues
+                    with patch.object(StateDatabase, "resolve_repaired_parent_issues",
+                                      autospec=True, side_effect=original) as settle:
+                        pipeline.start(repair_job_id)
+                        for _ in range(3000):
+                            if not pipeline.is_running(repair_job_id):
+                                break
+                            time.sleep(0.01)
+                        settle.assert_called_once()
                     self.assertFalse(pipeline.is_running(repair_job_id))
                 finally:
                     pipeline.close()
@@ -356,6 +431,14 @@ class RepairPreparationTests(unittest.TestCase):
                     code="remaining_code", severity="warning", blocking=False, retriable=True, repairStartModule="classify",
                     message="new", attempt=1,
                 ))
+                database.connection.execute("UPDATE jobs SET status='succeeded' WHERE job_id='repair'")
+                database.connection.execute(
+                    "UPDATE sample_state SET current_module_id='export',status='completed' WHERE job_id='repair'"
+                )
+                self.assertEqual(0, database.resolve_repaired_parent_issues("repair"))
+                database.connection.execute(
+                    "INSERT INTO export_artifacts VALUES ('repair',1,'json','image.json',?)", ("a" * 64,),
+                )
                 self.assertEqual(1, database.resolve_repaired_parent_issues("repair"))
                 fixed = database.connection.execute("SELECT resolved_at FROM issues WHERE issue_id='fixed'").fetchone()
                 remaining = database.connection.execute("SELECT severity,message,attempt,resolved_at FROM issues WHERE issue_id='remaining'").fetchone()

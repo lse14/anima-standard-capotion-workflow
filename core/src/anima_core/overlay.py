@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from .annotation_json import MAX_JSON_BYTES, read_annotation_bytes
+from .caption_protocol import MAX_FORMATTED_TXT_BYTES
 from .contracts import canonical_json, utc_now
 from .dataset_workspace import DatasetWorkspace
+from .workspace_cleanup import remove_owned_tree
 from .path_safety import (
     IMAGE_EXTENSIONS,
     PathSafetyError,
@@ -17,6 +20,7 @@ from .path_safety import (
     replace_with_sharing_retry,
     safe_relative_path,
     sha256_file,
+    windows_paths_equal,
 )
 
 
@@ -28,6 +32,27 @@ MOSS_ANNOTATIONS_DIRECTORY = "moss_annotations"
 
 class OverlayError(RuntimeError):
     pass
+
+
+def _read_metadata(path: Path, label: str) -> dict[str, object]:
+    # Both the manifest and the journal contain only identifiers and a
+    # handful of Windows paths. Never load a dataset-sized file at startup.
+    limit = 1024 * 1024
+    try:
+        canonicalize(path, must_exist=True, directory=False)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > limit:
+                raise OverlayError(f"{label} is too large")
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise OverlayError(f"{label} changed while reading")
+        value = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise OverlayError(f"{label} is missing or invalid") from exc
+    if not isinstance(value, dict):
+        raise OverlayError(f"{label} is not an object")
+    return value
 
 
 def _set_hidden(path: Path) -> None:
@@ -61,6 +86,7 @@ class OverlayLayout:
         if job_root.exists():
             raise OverlayError(f"task workspace already exists: {job_root}")
         job_root.mkdir()
+        job_identity = job_root.lstat()
         overlay = workspace.overlay_root(job_id)
         if overlay.exists():
             raise OverlayError(f"overlay already exists: {overlay}")
@@ -82,7 +108,7 @@ class OverlayLayout:
             atomic_write_bytes(overlay, OVERLAY_MARKER, (canonical_json(marker) + "\n").encode("utf-8"))
             _set_hidden(overlay)
         except Exception:
-            shutil.rmtree(job_root, ignore_errors=True)
+            remove_owned_tree(job_root, expected=job_identity, ignore_errors=True)
             raise
         return cls(job_id, dataset, overlay)
 
@@ -90,24 +116,26 @@ class OverlayLayout:
     def open_existing(cls, root: str | Path, expected_job_id: str, *, allow_missing_dataset: bool = False) -> "OverlayLayout":
         overlay = canonicalize(root, must_exist=True, directory=True).value
         marker_path = overlay / OVERLAY_MARKER
-        try:
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise OverlayError("overlay marker is missing or invalid") from exc
-        if marker.get("schemaVersion") != 1 or marker.get("jobId") != expected_job_id:
+        marker = _read_metadata(marker_path, "overlay marker")
+        if (marker.get("schemaVersion") != 1 or marker.get("jobId") != expected_job_id
+                or not isinstance(marker.get("datasetRoot"), str)):
             raise OverlayError("overlay marker does not match job")
         dataset = canonicalize(marker.get("datasetRoot", ""), must_exist=not allow_missing_dataset, directory=True).value
         ensure_within(dataset.parent, overlay)
         return cls(expected_job_id, dataset, overlay)
 
-    def annotation_path(self, annotation_key: str, suffix: str) -> Path:
+    @staticmethod
+    def annotation_relative(annotation_key: str, suffix: str) -> str:
         if suffix not in {".txt", ".json"}:
             raise OverlayError("unsupported annotation suffix")
         key = safe_relative_path(annotation_key)
         if key.split("\\", 1)[0].lower() == OCR_ANNOTATIONS_DIRECTORY:
             raise OverlayError("OCR sidecars must not use the business annotation tree")
-        relative = safe_relative_path(key + suffix)
-        return ensure_within(self.root / "annotations", self.root / "annotations" / Path(relative.replace("\\", os.sep)))
+        return "annotations\\" + safe_relative_path(key + suffix)
+
+    def annotation_path(self, annotation_key: str, suffix: str) -> Path:
+        relative = self.annotation_relative(annotation_key, suffix)
+        return ensure_within(self.root / "annotations", self.root / Path(relative.replace("\\", os.sep)))
 
     def ocr_sidecar_path(self, relative_image_path: str) -> Path:
         try:
@@ -137,19 +165,20 @@ class OverlayLayout:
         except PathSafetyError as exc:
             raise OverlayError("MOSS sidecar path is unsafe") from exc
 
-    def prepared_path(self, module_id: str, lease_id: str, suffix: str) -> Path:
+    @staticmethod
+    def prepared_relative(module_id: str, lease_id: str, suffix: str) -> str:
         if module_id not in {"caption", "classify", "replace", "ocr", "nl", "count_review", "dropout", "token_budget", "export"}:
             raise OverlayError("unsupported module")
         safe_lease = "".join(character for character in lease_id if character.isalnum() or character in "-_")
         if not safe_lease or safe_lease != lease_id or suffix not in {".txt", ".json"}:
             raise OverlayError("unsafe prepared artifact name")
-        relative = safe_relative_path(f"{module_id}\\{safe_lease}{suffix}")
-        return ensure_within(self.root / "prepared", self.root / "prepared" / Path(relative.replace("\\", os.sep)))
+        return safe_relative_path(f"prepared\\{module_id}\\{safe_lease}{suffix}")
+
+    def prepared_path(self, module_id: str, lease_id: str, suffix: str) -> Path:
+        return self.resolve_prepared(self.prepared_relative(module_id, lease_id, suffix))
 
     def write_annotation(self, annotation_key: str, suffix: str, data: bytes) -> Path:
-        self.annotation_path(annotation_key, suffix)
-        relative = "annotations\\" + safe_relative_path(annotation_key + suffix)
-        return atomic_write_bytes(self.root, relative, data)
+        return atomic_write_bytes(self.root, self.annotation_relative(annotation_key, suffix), data)
 
     def write_ocr_sidecar(self, relative_image_path: str, data: bytes) -> Path:
         self.ocr_sidecar_path(relative_image_path)
@@ -163,8 +192,6 @@ class OverlayLayout:
 
     def write_resource(self, relative_path: str, data: bytes) -> Path:
         relative = safe_relative_path(relative_path)
-        destination = ensure_within(self.root / "resources", self.root / "resources" / Path(relative.replace("\\", os.sep)))
-        destination.parent.mkdir(parents=True, exist_ok=True)
         return atomic_write_bytes(self.root, "resources\\" + relative, data)
 
     def resource_path(self, relative_path: str) -> Path:
@@ -172,10 +199,11 @@ class OverlayLayout:
         return ensure_within(self.root / "resources", self.root / "resources" / Path(relative.replace("\\", os.sep)))
 
     def write_prepared(self, module_id: str, lease_id: str, suffix: str, data: bytes) -> tuple[Path, str]:
-        path = self.prepared_path(module_id, lease_id, suffix)
-        relative = os.path.relpath(path, self.root)
-        written = atomic_write_bytes(self.root, relative, data)
-        return written, sha256_file(written)
+        relative = self.prepared_relative(module_id, lease_id, suffix)
+        # Pin the intended bytes. Commit and restart recovery independently
+        # verify the file on disk against this value before accepting it.
+        digest = hashlib.sha256(data).hexdigest()
+        return atomic_write_bytes(self.root, relative, data), digest
 
     def resolve_prepared(self, prepared_relative_path: str) -> Path:
         safe_prepared = safe_relative_path(prepared_relative_path)
@@ -238,14 +266,14 @@ class OverlayLayout:
     def commit_journal_path(self) -> Path:
         return self.root / "commit" / "journal.json"
 
-    def journal_state(self) -> str | None:
+    def read_journal(self) -> dict[str, object] | None:
         journal = self.commit_journal_path()
-        if not journal.exists():
+        return _read_metadata(journal, "commit journal") if journal.exists() else None
+
+    def journal_state(self) -> str | None:
+        value = self.read_journal()
+        if value is None:
             return None
-        try:
-            value = json.loads(journal.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise OverlayError("commit journal is unreadable") from exc
         state = value.get("state")
         if not isinstance(state, str):
             raise OverlayError("commit journal has no state")
@@ -267,11 +295,21 @@ class OverlayLayout:
         return state is not None and state not in RESOLVED_JOURNAL_STATES
 
     def discard(self) -> None:
+        original = self.root.lstat()
         verified = self.open_existing(self.root, self.job_id)
+        dataset = verified.dataset_root
+        legacy = dataset.parent / f".{dataset.name}.anima-overlay-{self.job_id}"
+        workspace = DatasetWorkspace.for_dataset(dataset)
+        modern = windows_paths_equal(verified.root, workspace.overlay_root(self.job_id))
+        if (not windows_paths_equal(dataset, self.dataset_root)
+                or not modern and not windows_paths_equal(verified.root, legacy)):
+            raise OverlayError("overlay cleanup path does not belong to this task")
         if verified.has_unresolved_journal():
             raise OverlayError("commit journal must be resolved before discard")
         job_root = verified.root.parent
-        shutil.rmtree(verified.root)
+        remove_owned_tree(verified.root, expected=original)
+        if not modern:
+            return
         # Reclaim only this resolved task directory.  Sibling jobs and
         # dataset-level backups remain untouched.
         try:
@@ -279,6 +317,10 @@ class OverlayLayout:
                 job_root.rmdir()
         except OSError:
             pass
+
+
+def _read_annotation(path: Path, suffix: str) -> bytes:
+    return read_annotation_bytes(path, MAX_FORMATTED_TXT_BYTES if suffix == ".txt" else MAX_JSON_BYTES)
 
 
 @dataclass(frozen=True)
@@ -291,7 +333,7 @@ class BaselineView:
 
     def read(self, annotation_key: str, suffix: str) -> bytes | None:
         path = self.annotation_path(annotation_key, suffix)
-        return path.read_bytes() if path.is_file() else None
+        return _read_annotation(path, suffix) if path.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -303,7 +345,7 @@ class WorkingAnnotationView:
     def read(self, annotation_key: str, suffix: str) -> bytes | None:
         overlay_path = self.overlay.annotation_path(annotation_key, suffix)
         if overlay_path.is_file():
-            return overlay_path.read_bytes()
+            return _read_annotation(overlay_path, suffix)
         return self.baseline.read(annotation_key, suffix) if self.allow_baseline_fallback else None
 
 

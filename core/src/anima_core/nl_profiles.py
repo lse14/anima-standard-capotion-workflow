@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .local_settings import edit_document, publish_settings, serialized
 
 
 PROFILE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -158,6 +160,10 @@ MAX_PROMPT_MANIFEST_BYTES = 16_384
 
 class NlProfileError(ValueError):
     pass
+
+
+class NlProfileRollbackError(RuntimeError):
+    """The new profile may still be visible after a database failure."""
 
 
 def _prompt_paths(prompt_version: str) -> tuple[str, str, str]:
@@ -392,7 +398,12 @@ class NlApiProfileStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else Path(os.environ["LOCALAPPDATA"]) / "AnimaDatasetTool" / "nl-api-profiles.json"
 
-    def _load_document(self) -> tuple[str | None, tuple[NlApiProfile, ...]]:
+    def edit(self):
+        """Keep a compensating runtime rollback in the same file transaction."""
+        return edit_document(self.path)
+
+    @serialized
+    def load_document(self) -> tuple[str | None, tuple[NlApiProfile, ...]]:
         try:
             raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -412,8 +423,9 @@ class NlApiProfileStore:
         return default, profiles
 
     def load_all(self) -> tuple[NlApiProfile, ...]:
-        return self._load_document()[1]
+        return self.load_document()[1]
 
+    @serialized
     def snapshot_document(self) -> bytes | None:
         """Capture the exact profile document for a compensating rollback."""
         try:
@@ -421,6 +433,7 @@ class NlApiProfileStore:
         except FileNotFoundError:
             return None
 
+    @serialized
     def restore_document(self, snapshot: bytes | None) -> None:
         """Restore a document captured by :meth:`snapshot_document` atomically."""
         if snapshot is None:
@@ -429,52 +442,57 @@ class NlApiProfileStore:
             except FileNotFoundError:
                 return
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".rollback.tmp")
-        try:
-            temporary.write_bytes(snapshot)
-            os.replace(temporary, self.path)
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+        publish_settings(self.path, snapshot)
 
     def default_profile_id(self) -> str | None:
-        return self._load_document()[0]
+        return self.load_document()[0]
 
     def _write(self, profiles: tuple[NlApiProfile, ...], default_profile_id: str | None) -> None:
         if default_profile_id is not None and default_profile_id not in {item.profileId for item in profiles}:
             raise NlProfileError("NL API default profile is invalid")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         target = {
             "schemaVersion": 2,
             "defaultProfileId": default_profile_id,
             "profiles": [item.persisted_dict() for item in sorted(profiles, key=lambda item: item.profileId)],
         }
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(json.dumps(target, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, self.path)
+        publish_settings(self.path, (json.dumps(target, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
+    @serialized
+    def copy(self, source_id: str, target_id: str, name: str | None = None) -> NlApiProfile:
+        profiles = {profile.profileId: profile for profile in self.load_all()}
+        source = profiles.get(source_id)
+        if source is None:
+            raise KeyError(source_id)
+        if target_id in profiles:
+            raise NlProfileError("profile_already_exists")
+        return self.save(replace(
+            source, profileId=target_id, name=name or f"{source.name or source_id} copy",
+            systemPrompt="", revision=1, updatedAt="",
+        ))
+
+    @serialized
     def save(self, profile: NlApiProfile, *, expected_revision: int | None = None) -> NlApiProfile:
-        default, current = self._load_document()
+        default, current = self.load_document()
         existing = next((item for item in current if item.profileId == profile.profileId), None)
-        if expected_revision is not None and (existing is None or existing.revision != expected_revision):
+        # Revision zero is a create-only request from a window with no saved profile.
+        if expected_revision is not None and expected_revision != (existing.revision if existing else 0):
             raise NlProfileError("profile_revision_conflict")
         revision = (existing.revision + 1) if existing is not None else max(1, profile.revision)
-        saved = NlApiProfile(
-            profile.profileId, profile.endpoint, profile.model, profile.backupModel, profile.apiCredentialRef,
-            profile.systemPrompt, profile.policy, profile.name, profile.protocol, profile.providerLabel,
-            profile.jsonMode, revision, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        saved = replace(
+            profile, apiPolicy=profile.policy, revision=revision,
+            updatedAt=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         )
+        # Direct callers and copies must satisfy the same schema as the next read.
+        NlApiProfile.from_dict(saved.persisted_dict())
         profiles = tuple(saved if item.profileId == saved.profileId else item for item in current)
         if existing is None:
             profiles = (*profiles, saved)
         self._write(profiles, default or (saved.profileId if len(profiles) == 1 else None))
         return saved
 
+    @serialized
     def set_default(self, profile_id: str, *, expected_revision: int | None = None) -> None:
-        default, profiles = self._load_document()
+        default, profiles = self.load_document()
         profile = next((item for item in profiles if item.profileId == profile_id), None)
         if profile is None:
             raise NlProfileError("NL API profile does not exist")
@@ -482,10 +500,11 @@ class NlApiProfileStore:
             raise NlProfileError("profile_revision_conflict")
         self._write(profiles, profile_id)
 
+    @serialized
     def delete(self, profile_id: str) -> None:
         if not PROFILE_ID.fullmatch(profile_id):
             raise NlProfileError("NL API profile id is invalid")
-        default, current = self._load_document()
+        default, current = self.load_document()
         profiles = {item.profileId: item for item in current}
         if profile_id not in profiles:
             return

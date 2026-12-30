@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .ocr_sidecar import read_ocr_sidecar_bytes
 from .overlay import OverlayError, OverlayLayout
 from .path_safety import ensure_within, windows_paths_equal
 
@@ -28,10 +29,10 @@ class OcrWorkingSidecarView:
         if overlay_path.exists():
             if not overlay_path.is_file():
                 raise OverlayError("OCR task sidecar path is not a file")
-            return overlay_path.read_bytes()
+            return read_ocr_sidecar_bytes(overlay_path)
         dataset_path = self.dataset_sidecar_path(relative_image_path)
         if not dataset_path.exists():
             return None
         if not dataset_path.is_file():
             raise OverlayError("OCR dataset sidecar path is not a file")
-        return dataset_path.read_bytes()
+        return read_ocr_sidecar_bytes(dataset_path)

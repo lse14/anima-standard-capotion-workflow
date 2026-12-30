@@ -258,6 +258,71 @@ class CountReviewFixture:
 
 
 class CountReviewTests(unittest.TestCase):
+    def test_page_counts_follow_module_scope_and_resolution_without_counting_trigger_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = CountReviewFixture(
+                Path(temporary), ((_evidence("solo"), _observation("observed", "duo")),) * 3,
+            )
+            db = fixture.database
+            service = CountReviewService(db, "job-review")
+            try:
+                # Other SQL effects in the transaction must not inflate the insert result.
+                db.connection.executescript("""
+                    CREATE TEMP TABLE observed(id INTEGER);
+                    CREATE TEMP TRIGGER watch_review AFTER INSERT ON count_review_decisions
+                    BEGIN INSERT INTO observed VALUES (NEW.sample_id); END;
+                """)
+                self.assertEqual(3, service.initialize().inserted)
+                self.assertEqual(0, service.initialize().inserted)
+                db.set_job_status("job-review", "reviewing", current_module_id="count_review")
+
+                def check(targets: int, pending: int) -> None:
+                    page = service.page(after_sample_id=500, limit=1)
+                    self.assertEqual([], page["items"])
+                    self.assertEqual((targets, pending), (page["targetCount"], page["pendingCount"]))
+                    self.assertEqual(targets, db.count_current_review_targets("job-review"))
+                    self.assertEqual(pending, db.count_current_review_decisions("job-review", status="pending"))
+
+                check(3, 3)
+                service.resolve(1, expected_version=1, source="classify")
+                check(3, 2)
+                with self.assertRaises(RuntimeError), db.transaction(immediate=True):
+                    db.connection.execute("UPDATE sample_state SET current_module_id='dropout'")
+                    raise RuntimeError("rollback")
+                check(3, 2)
+                db.connection.execute("UPDATE sample_state SET current_module_id='dropout' WHERE sample_id<>3")
+                check(1, 1)
+                db.connection.execute("UPDATE sample_state SET current_module_id='count_review'")
+                check(3, 2)
+                db.connection.execute("DELETE FROM samples WHERE sample_id=3")
+                check(2, 1)
+                db.connection.execute("DELETE FROM count_review_decisions")
+                check(2, 0)
+                with self.assertRaises(ValueError):
+                    db.confirm_count_review("job-review", expected_config_hash=fixture.config.config_hash)
+            finally:
+                fixture.close()
+
+    def test_page_count_work_is_bounded_and_in_the_same_read_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = CountReviewFixture(Path(temporary))
+            db = fixture.database
+            service = CountReviewService(db, "job-review")
+            try:
+                service.initialize()
+                reads = []
+                db.connection.set_trace_callback(lambda sql: reads.append((sql.lower(), db.connection.in_transaction)))
+                service.page(after_sample_id=100, limit=1)
+                db.connection.set_trace_callback(None)
+                queries = [(sql, active) for sql, active in reads if "select" in sql and "count_review" in sql]
+                self.assertTrue(queries)
+                self.assertFalse(any("count(*)" in sql for sql, _ in queries))
+                self.assertTrue(all(active for _, active in queries))
+                self.assertFalse(db.connection.in_transaction)
+            finally:
+                db.connection.set_trace_callback(None)
+                fixture.close()
+
     def test_pipeline_confirmation_waits_for_the_review_initializer_to_unregister(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             fixture = CountReviewFixture(
@@ -511,6 +576,8 @@ class CountReviewTests(unittest.TestCase):
                 self.assertEqual((6, 3, 2), (first["targetCount"], first["pendingCount"], first["nextAfterSampleId"]))
                 second = page(afterSampleId=2, limit=2)
                 self.assertEqual([3, 4], [item["sampleId"] for item in second["items"]])
+                self.assertIsNone(page(afterSampleId=4, limit=2)["nextAfterSampleId"])
+                self.assertIsNone(page(status="pending", limit=3)["nextAfterSampleId"])
                 self.assertEqual([2, 3, 6], [item["sampleId"] for item in page(status="pending")["items"]])
                 self.assertEqual([2], [item["sampleId"] for item in page(reason="count_observation_mismatch")["items"]])
                 self.assertEqual([4, 6], [item["sampleId"] for item in page(classifyCount="unavailable")["items"]])

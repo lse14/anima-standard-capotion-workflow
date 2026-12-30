@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useState } from "react";
 
 import { ApiError, selectLocalPath, type PathPickerPurpose } from "../api";
@@ -56,7 +57,7 @@ export function PathPicker({ id, value, purpose, disabled, placeholder, copy, on
         }}
       />
       <button type="button" disabled={disabled || pending} aria-busy={pending} onClick={() => void selectPath()}>
-        {pending ? copy.selectingLabel : copy.selectLabel}
+        <Icon name="setup" size={17} />{pending ? copy.selectingLabel : copy.selectLabel}
       </button>
     </div>
     {error && <small className="path-picker-error" role="alert">{error}</small>}

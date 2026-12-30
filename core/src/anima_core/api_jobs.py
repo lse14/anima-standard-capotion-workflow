@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Query
 
-from .annotation_restore import AnnotationRestoreCoordinator, AnnotationRestoreError
+from .annotation_restore import AnnotationRestoreError
+from .restore_service import annotation_backup_path, annotation_restore_state, restore_job
 from .api_context import ControlPlaneContext, bad_request, conflict, not_found
 from .api_models import (
     _ConfirmBody,
@@ -16,16 +20,16 @@ from .api_models import (
     parse_create_job_body,
 )
 from .commit_journal import CommitJournalError, load as load_journal
-from .contracts import job_config_supports_ocr_device, pipeline_module_ids
-from .dataset_workspace import DatasetWorkspace
+from .contracts import CURRENT_JOB_CONFIG_SCHEMA_VERSION, job_config_supports_ocr_device, pipeline_module_ids
 from .db import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, StateDatabase
 from .export_recommit import ExportRecommitError, ExportRecommitService
 from .export_summary import build_export_summary
+from .file_progress import FileProgress
 from .job_preflight import JobPreflightError
-from .lifecycle import JobLifecycle, JobLifecycleError
+from .lifecycle import JobLifecycle, JobLifecycleError, JobOperationBusy, JobOperations, finish_stopped_cancellation
 from .locks import DatasetClaimConflict, DatasetLockError
-from .nl_runner import pending_api_decisions
-from .ocr_runtime_binding import OcrExecutionError, read_runtime_binding
+from .db_nl_export import pending_api_decisions
+from .ocr_runtime_binding import OcrExecutionError, read_runtime_binding, runtime_snapshot
 from .overlay import OverlayError, OverlayLayout
 from .path_safety import PathSafetyError
 from .pipeline import PipelineError
@@ -71,23 +75,7 @@ def _ocr_runtime_snapshot(job: object, config: object) -> dict[str, object] | No
         binding = read_runtime_binding(path)
     except (KeyError, OverlayError, OcrExecutionError, OSError, ValueError):
         return {"availability": "unavailable", **empty, "startupReason": "binding_invalid"}
-    return {
-        "availability": "available",
-        "runtimeId": binding.runtimeId,
-        "gpuName": binding.gpuName,
-        "totalVramBytes": binding.totalVramBytes,
-        "requestedDevice": binding.requestedDevice,
-        "observedDevice": binding.observedDevice,
-        "recommended": {
-            "textDetLimitSideLen": binding.recommended.textDetLimitSideLen,
-            "textBatchSize": binding.recommended.textBatchSize,
-        },
-        "effective": {
-            "textDetLimitSideLen": binding.effectiveTextDetLimitSideLen,
-            "textBatchSize": binding.effectiveTextBatchSize,
-        },
-        "startupReason": binding.startupReason,
-    }
+    return runtime_snapshot(binding)
 
 
 def _dropout_runtime_snapshot(job: object) -> dict[str, object] | None:
@@ -172,27 +160,52 @@ def _preflight_progress_response(database: StateDatabase, job_id: str) -> dict[s
     }
 
 
-def _annotation_backup_path(job_id: str, dataset: Path) -> Path | None:
-    """Locate the ZIP an Export commit recorded, for both workspace layouts.
-
-    Export writes into the dataset's workspace beside the dataset
-    (``DatasetWorkspace.backup_zip``) for new overlays and into the legacy
-    ``.<dataset>.anima-backups`` sibling for older ones, so both are probed.
-    """
-    candidates: list[Path] = []
+def _submission_snapshot(
+    database: StateDatabase, job: sqlite3.Row, starting: Callable[[str], bool],
+) -> dict[str, object] | None:
+    """Reconnect a browser to a durable check or a confirmed, unstarted workspace."""
+    if job["config_schema_version"] != CURRENT_JOB_CONFIG_SCHEMA_VERSION:
+        return None
+    job_id, status = job["job_id"], job["status"]
+    if status == "preparing_workspace" and job["current_module_id"] == "workspace" and job["overlay_root"]:
+        return {"phase": "starting" if starting(job_id) else "prepared"}
+    if status not in {"ready", "preflighting"} or job["overlay_root"]:
+        return None
     try:
-        candidates.append(DatasetWorkspace.for_dataset(dataset, must_exist=False).backup_zip(job_id))
-    except (OSError, ValueError):
-        pass
-    candidates.append(dataset.parent / f".{dataset.name}.anima-backups" / f"{job_id}.zip")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+        progress = _preflight_progress_response(database, job_id)
+    except (KeyError, ValueError):
+        return None  # Synchronous and older tasks can have no durable report.
+    if status == "preflighting" and progress["status"] in {"queued", "preflighting"}:
+        return {"phase": "checking", "progress": progress}
+    summary = progress["summary"]
+    if (
+        status == "ready" and progress["status"] == "completed" and isinstance(summary, dict)
+        and summary.get("jobId") == job_id and summary.get("configHash") == job["config_hash"]
+        and type(summary.get("sampleCount")) is int and summary["sampleCount"] == job["sample_count"]
+    ):
+        return {"phase": "ready", "progress": progress}
     return None
 
 
 def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
     router = APIRouter()
+    # Requests from all tabs must share the same per-job exclusion guard.
+    operations = getattr(context.pipeline_service, "job_operations", None) or JobOperations()
+
+    @contextmanager
+    def lifecycle_database(job_id: str) -> Iterator[StateDatabase]:
+        try:
+            with operations.claim(job_id), closing(StateDatabase.open(context.database_path)) as database:
+                yield database
+        except JobOperationBusy as exc:
+            raise conflict(exc) from exc
+
+    file_progress = getattr(context.pipeline_service, "file_progress", None) or FileProgress()
+    is_running = getattr(context.pipeline_service, "is_running", lambda _: False)
+    recommit_service = ExportRecommitService(context.database_path, file_progress=file_progress)
+
+    def starting(job_id: str) -> bool:
+        return operations.is_starting(job_id) or is_running(job_id)
 
     @router.get("/api/jobs")
     def list_jobs(
@@ -211,14 +224,14 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 "SELECT job_id,status,current_module_id,dataset_root,sample_count,pinned,created_at,finished_at"
                 f" FROM jobs{predicate}{' AND ' if predicate else ' WHERE '}NOT EXISTS "
                 "(SELECT 1 FROM repair_jobs WHERE repair_jobs.repair_job_id=jobs.job_id) "
-                "ORDER BY created_at DESC,job_id DESC LIMIT ?", [*cursor, limit],
+                "ORDER BY created_at DESC,job_id DESC LIMIT ?", [*cursor, limit + 1],
             ))
             jobs = [{
                 "jobId": row["job_id"], "status": row["status"], "currentModuleId": row["current_module_id"],
                 "datasetRoot": row["dataset_root"], "sampleCount": row["sample_count"],
                 "pinned": bool(row["pinned"]), "createdAt": row["created_at"], "finishedAt": row["finished_at"],
-            } for row in rows]
-            exhausted = len(jobs) < limit
+            } for row in rows[:limit]]
+            exhausted = len(rows) <= limit
             return {
                 "jobs": jobs,
                 "nextAfterCreatedAt": None if exhausted else jobs[-1]["createdAt"],
@@ -237,14 +250,30 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
     ) -> dict[str, object]:
         database = StateDatabase.open(context.database_path)
         try:
+            # Pin one WAL read snapshot through the module and issue queries.
+            # A pause or module transition may commit between any two reads.
+            database.connection.execute("BEGIN")
             try:
                 job = database.get_job(job_id)
             except KeyError as exc:
                 raise not_found(exc) from exc
             events = database.event_page(job_id, afterEventId, limit)
+            # Event pages are incremental and may start long before a terminal
+            # failure. Pin just its existing message to the current task snapshot.
+            failure_message = None
+            if job["status"] == "failed" and job["last_event_id"]:
+                last = database.event_page(job_id, int(job["last_event_id"]) - 1, limit=1)
+                if (last and last[0]["status"] == "failed" and last[0]["event_id"] == job["last_event_id"]
+                        and last[0]["module_id"] == job["current_module_id"] and last[0]["config_hash"] == job["config_hash"]
+                        and isinstance(last[0]["message"], str)):
+                    failure_message = last[0]["message"][:2048]
             issues = database.page_issues(
                 job_id, after_sample_id=issueAfterSampleId or None, after_issue_id=issueAfterIssueId, limit=limit,
+                include_lookahead=True,
             )
+            has_more_issues = len(issues) > limit
+            if has_more_issues:
+                issues.pop()
             parent_job_id = database.repair_parent_job_id(job_id)
             repair_children = [{
                 "jobId": row["job_id"], "status": row["status"], "currentModuleId": row["current_module_id"],
@@ -290,6 +319,7 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 api_runtime, api_runtime_pending = _nl_api_runtime_snapshot(dict(job), config)
             except (CommitJournalError, OSError, UnicodeError, ValueError) as exc:
                 raise bad_request(exc) from exc
+            progress = file_progress.snapshot(job_id)
             return {
                 "job": {
                     "jobId": job["job_id"], "status": job["status"], "currentModuleId": job["current_module_id"],
@@ -301,6 +331,13 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                     "configHash": job["config_hash"], "manifestSchemaVersion": job["manifest_schema_version"],
                     "createdAt": job["created_at"], "startedAt": job["started_at"],
                     "cancelRequestedAt": job["cancel_requested_at"], "finishedAt": job["finished_at"],
+                    "datasetRoot": str(job["dataset_root"]),
+                    "sampleCount": int(job["sample_count"]),
+                    "annotationRestoreState": annotation_restore_state(job),
+                    "fileProgress": progress,
+                    "pausePending": job["status"] == "paused" and is_running(job_id),
+                    "submission": None if progress else _submission_snapshot(database, job, starting),
+                    "failureMessage": failure_message,
                     "frozenConfig": config,
                     "apiRuntime": api_runtime,
                     "apiRuntimePending": api_runtime_pending,
@@ -322,6 +359,7 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 "dropoutRuntime": dropout_runtime,
                 "events": [dict(row) for row in events],
                 "issues": [dict(row) for row in issues],
+                "hasMoreIssues": has_more_issues,
                 "exportSummary": export_summary,
                 "repairPreview": repair_preview,
                 "repairChildren": repair_children,
@@ -408,11 +446,15 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
     @router.post("/api/jobs/{job_id}/confirm-workspace")
     def confirm_workspace(job_id: str, body: _WorkspaceBody) -> dict[str, object]:
         try:
-            return context.preparation_service.confirm_workspace(
-                job_id,
-                confirmed=body.confirmed,
-                confirmed_rebuild=body.confirmedRebuild,
-            )
+            with operations.claim(job_id), file_progress.track(job_id) as report:
+                return context.preparation_service.confirm_workspace(
+                    job_id,
+                    confirmed=body.confirmed,
+                    confirmed_rebuild=body.confirmedRebuild,
+                    report=report, cancel_check=operations.closing.is_set,
+                )
+        except JobOperationBusy as exc:
+            raise conflict(exc) from exc
         except KeyError as exc:
             raise not_found(exc) from exc
         except DatasetClaimConflict as exc:
@@ -450,7 +492,9 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
     def resume_pipeline(job_id: str) -> dict[str, str]:
         try:
             context.pipeline_service.resume(job_id)
-            return {"status": "running"}
+            # A token review can remain blocked or go straight to Export.
+            with closing(StateDatabase.open(context.database_path)) as database:
+                return {"status": str(database.get_job(job_id)["status"])}
         except KeyError as exc:
             raise not_found(exc) from exc
         except PipelineError as exc:
@@ -478,7 +522,6 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
 
     @router.post("/api/jobs/{job_id}/repair")
     def repair_job(job_id: str) -> dict[str, object]:
-        released_parent_lock: str | None = None
         try:
             database = StateDatabase.open(context.database_path)
             try:
@@ -489,9 +532,7 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 estimated_requests = nl_upper_bound if isinstance(nl, dict) and nl.get("enabled") is True and nl.get("apiEnabled") is True else 0
             finally:
                 database.close()
-            released_parent_lock = context.release_lock_for_repair(job_id)
-            result = context.repair_service.prepare(job_id)
-            context.pipeline_service.start(result.repairJobId)
+            result = context.start_repair(job_id, lambda report: context.repair_service.prepare(job_id, report=report))
             return {
                 "jobId": result.repairJobId, "parentJobId": result.parentJobId,
                 "targetCount": target_count, "preparedTargetCount": result.targetCount,
@@ -500,23 +541,32 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
         except KeyError as exc:
             raise not_found(exc) from exc
         except (JobPreflightError, RepairPreparationError, PipelineError, SchedulerError, ValueError) as exc:
-            if released_parent_lock:
-                context.restore_lock_after_repair_failure(job_id, released_parent_lock)
             raise bad_request(exc) from exc
 
     @router.post("/api/jobs/{job_id}/recover")
     def recover_job(job_id: str, body: _ConfirmBody) -> dict[str, object]:
         try:
             return context.pipeline_service.recover_job(job_id, confirmed=body.confirmed)
+        except JobOperationBusy as exc:
+            raise conflict(exc) from exc
         except KeyError as exc:
             raise not_found(exc) from exc
-        except (PipelineError, SchedulerError, ValueError) as exc:
+        except (CommitJournalError, OverlayError, PipelineError, SchedulerError, ValueError) as exc:
+            raise bad_request(exc) from exc
+
+    @router.get("/api/jobs/{job_id}/unlabeled-retry-draft")
+    def unlabeled_retry_draft(job_id: str) -> dict[str, object]:
+        try:
+            return context.preparation_service.unlabeled_retry_draft(job_id)
+        except KeyError as exc:
+            raise not_found(exc) from exc
+        except (OSError, ValueError) as exc:
             raise bad_request(exc) from exc
 
     @router.get("/api/jobs/{job_id}/export/recommit")
     def preview_export_recommit(job_id: str) -> dict[str, object]:
         try:
-            return ExportRecommitService(context.database_path).preview(job_id)
+            return recommit_service.preview(job_id)
         except KeyError as exc:
             raise not_found(exc) from exc
         except (ExportRecommitError, ValueError) as exc:
@@ -525,14 +575,21 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
     @router.post("/api/jobs/{job_id}/export/recommit")
     def recommit_export(job_id: str, body: _ExportRecommitBody) -> dict[str, object]:
         try:
-            return ExportRecommitService(context.database_path).recommit(
-                job_id,
-                confirmed=body.confirmed,
-                inventory_fingerprint=body.inventoryFingerprint,
-            )
+            with operations.claim(job_id):
+                return recommit_service.recommit(
+                    job_id,
+                    confirmed=body.confirmed,
+                    inventory_fingerprint=body.inventoryFingerprint,
+                )
+        except JobOperationBusy as exc:
+            raise conflict(exc) from exc
         except KeyError as exc:
             raise not_found(exc) from exc
-        except (ExportRecommitError, PipelineError, ValueError) as exc:
+        except ExportRecommitError as exc:
+            if exc.code in {"recommit_active", "fingerprint_conflict"}:
+                raise conflict(exc) from exc
+            raise bad_request(exc) from exc
+        except (PipelineError, OSError, ValueError) as exc:
             raise bad_request(exc) from exc
 
     @router.post("/api/jobs/{job_id}/cancel")
@@ -541,8 +598,8 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
         try:
             try:
                 database.begin_cancellation(job_id)
-                if not database.count_in_flight(job_id):
-                    database.settle_cancellation(job_id)
+                if not context.pipeline_service.is_running(job_id):
+                    finish_stopped_cancellation(database, job_id)
                 return {"status": str(database.get_job(job_id)["status"])}
             except KeyError as exc:
                 raise not_found(exc) from exc
@@ -565,8 +622,7 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
 
     @router.post("/api/jobs/{job_id}/discard")
     def discard_job(job_id: str, body: _ConfirmBody) -> dict[str, object]:
-        database = StateDatabase.open(context.database_path)
-        try:
+        with lifecycle_database(job_id) as database:
             try:
                 job = database.get_job(job_id)
                 lifecycle = JobLifecycle(database)
@@ -584,20 +640,20 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 raise not_found(exc) from exc
             except (JobLifecycleError, JobPreflightError, ValueError) as exc:
                 raise bad_request(exc) from exc
-        finally:
-            database.close()
+
+    def release_completed_lock(database: StateDatabase, job_id: str) -> None:
+        if database.repair_parent_job_id(job_id) is None:
+            context.preparation_service.release_lock_for_history_deletion(job_id)
+        else:
+            context.repair_service.release_lock_for_history_deletion(job_id)
 
     @router.post("/api/jobs/{job_id}/delete-history")
     def delete_completed_history(job_id: str, body: _ConfirmBody) -> dict[str, object]:
-        database = StateDatabase.open(context.database_path)
-        try:
+        with lifecycle_database(job_id) as database:
             try:
                 lifecycle = JobLifecycle(database)
                 lifecycle.ensure_history_delete_allowed(job_id, confirmed=body.confirmed)
-                if database.repair_parent_job_id(job_id) is None:
-                    context.preparation_service.release_lock_for_history_deletion(job_id)
-                else:
-                    context.repair_service.release_lock_for_history_deletion(job_id)
+                release_completed_lock(database, job_id)
                 result = lifecycle.delete_history(job_id, confirmed=body.confirmed)
                 return {
                     "jobId": result.jobId,
@@ -608,39 +664,30 @@ def build_jobs_router(context: ControlPlaneContext) -> APIRouter:
                 raise not_found(exc) from exc
             except (JobLifecycleError, JobPreflightError, DatasetLockError, ValueError) as exc:
                 raise bad_request(exc) from exc
-        finally:
-            database.close()
 
     @router.post("/api/jobs/{job_id}/restore-original-annotations")
     def restore_original_annotations(job_id: str, body: _ConfirmBody) -> dict[str, object]:
         if not body.confirmed:
             raise bad_request(ValueError("annotation restoration requires explicit confirmation"))
-        database = StateDatabase.open(context.database_path)
-        try:
+        with lifecycle_database(job_id) as database:
             try:
                 job = database.get_job(job_id)
             except KeyError as exc:
                 raise not_found(exc) from exc
             dataset = Path(str(job["dataset_root"]))
-            backup = _annotation_backup_path(job_id, dataset)
+            backup = annotation_backup_path(job_id, dataset)
             if job["status"] not in {"succeeded", "succeeded_with_issues"} or backup is None:
                 raise bad_request(ValueError("only a completed task with its annotation backup can restore originals"))
-            # A committed task no longer owns an overlay, so restoration carries its own
-            # one-shot overlay for the commit journal (ROADMAP.md:1056).
             try:
-                layout = OverlayLayout.create(dataset, f"restore-{job_id}")
-            except (OverlayError, OSError, ValueError) as exc:
+                with file_progress.track(job_id) as report:
+                    result = restore_job(
+                        database, job_id, dataset, backup, report=report,
+                        release_completed=lambda owner: release_completed_lock(database, owner),
+                    )
+            except DatasetLockError as exc:
+                raise conflict(exc) from exc
+            except (AnnotationRestoreError, OverlayError, OSError, ValueError) as exc:
                 raise bad_request(exc) from exc
-            try:
-                result = AnnotationRestoreCoordinator(layout).restore(backup)
-            except (AnnotationRestoreError, OSError, ValueError) as exc:
-                raise bad_request(exc) from exc
-            try:
-                layout.discard()
-            except (OverlayError, OSError):
-                pass  # The switch already committed; a retained journal is diagnostic only.
             return {"jobId": job_id, "restored": result.restored, "backupZip": str(result.backupZip)}
-        finally:
-            database.close()
 
     return router

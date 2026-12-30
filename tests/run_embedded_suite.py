@@ -23,7 +23,7 @@ WORKER_TESTS = {
     "classify-e621": ("test_classify_processing.py",),
     "replace-e621": ("test_replace_processing.py", "test_replace_resource.py"),
     "nl": ("test_nl_worker.py", "test_nl_artist_injection.py"),
-    "policy": ("test_policy.py", "test_policy_worker.py"),
+    "policy": ("test_policy.py", "test_policy_worker.py", "test_quality_images.py"),
     "export": ("test_export_worker.py",),
     "token-budget": ("test_token_budget_worker.py",),
 }

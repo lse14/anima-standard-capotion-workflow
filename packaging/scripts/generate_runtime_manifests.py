@@ -54,7 +54,8 @@ ASSEMBLED_OCR_GPU_RUNTIME = (
     ),
 )
 RUNTIME_SHARED_PACKAGES = {
-    "core": ("anima_caption_format",),
+    "core": ("anima_caption_format", "anima_dictionary"),
+    "classify-e621": ("anima_dictionary",),
     "export": ("anima_caption_format",),
     "token-budget": ("anima_caption_format",),
 }

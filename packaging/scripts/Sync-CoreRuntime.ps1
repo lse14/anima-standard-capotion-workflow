@@ -137,7 +137,8 @@ if ($SkipManifestRefresh -and (Test-SamePath $project $scriptProjectRoot)) {
 
 $trees = @(
     @{ Source = 'core\src\anima_core'; Target = '.runtime-build\runtimes\core\Lib\site-packages\anima_core'; Label = 'Core owner' },
-    @{ Source = 'shared\anima_caption_format\anima_caption_format'; Target = '.runtime-build\runtimes\core\Lib\site-packages\anima_caption_format'; Label = 'Core shared caption format' }
+    @{ Source = 'shared\anima_caption_format\anima_caption_format'; Target = '.runtime-build\runtimes\core\Lib\site-packages\anima_caption_format'; Label = 'Core shared caption format' },
+    @{ Source = 'shared\anima_dictionary\anima_dictionary'; Target = '.runtime-build\runtimes\core\Lib\site-packages\anima_dictionary'; Label = 'Core shared dictionary reader' }
 )
 $controlledFiles = @(
     @{ Source = 'core\src\anima_core\benchmark_baseline_v1.json'; Target = '.runtime-build\runtimes\core\Lib\site-packages\anima_core\benchmark_baseline_v1.json'; Label = 'Core baseline asset' }

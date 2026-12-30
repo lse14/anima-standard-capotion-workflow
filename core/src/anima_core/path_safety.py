@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import ctypes
 import hashlib
 import os
@@ -10,7 +11,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import BinaryIO, Callable, Iterable, Literal
 
 
 IMAGE_EXTENSIONS = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp", ".bmp": "bmp"}
@@ -19,6 +20,10 @@ RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(
 
 class PathSafetyError(ValueError):
     pass
+
+
+class ImageIdentityError(ValueError):
+    """The source no longer has the identity frozen for this workspace."""
 
 
 @dataclass(frozen=True)
@@ -42,12 +47,15 @@ def _ordinal_fold(value: str) -> str:
     return unicodedata.normalize("NFC", value).lower()
 
 
+if os.name == "nt":
+    _compare_ordinal = ctypes.windll.kernel32.CompareStringOrdinal
+    _compare_ordinal.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int]
+    _compare_ordinal.restype = ctypes.c_int
+
+
 def windows_compare(left: str, right: str) -> int:
     if os.name == "nt":
-        compare = ctypes.windll.kernel32.CompareStringOrdinal
-        compare.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_bool]
-        compare.restype = ctypes.c_int
-        result = compare(left, -1, right, -1, True)
+        result = _compare_ordinal(left, -1, right, -1, True)
         if result:
             return result - 2
         raise PathSafetyError(f"CompareStringOrdinal failed with Win32 error {ctypes.get_last_error()}")
@@ -82,6 +90,8 @@ def long_path(path: str | Path) -> str | Path:
 def _is_reparse(path: Path) -> bool:
     try:
         information = os.lstat(path)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise PathSafetyError(f"cannot inspect path without following links: {path}") from exc
     attributes = getattr(information, "st_file_attributes", 0)
@@ -100,18 +110,16 @@ def _check_component(component: str) -> None:
         raise PathSafetyError(f"reserved Windows device name: {component}")
 
 
-def _existing_components(path: Path) -> Iterable[Path]:
+def _check_existing_components(path: Path) -> None:
     anchor = Path(path.anchor)
     current = anchor
     for component in path.parts[1:] if path.anchor else path.parts:
         current = current / component
         try:
-            os.lstat(current)
+            if _is_reparse(current):
+                raise PathSafetyError(f"reparse point is not allowed: {current}")
         except FileNotFoundError:
             break
-        except OSError as exc:
-            raise PathSafetyError(f"cannot inspect path component: {current}") from exc
-        yield current
 
 
 def _absolute_path_parts(path: str | Path) -> tuple[str, ...]:
@@ -139,7 +147,7 @@ def windows_path_is_within(root: str | Path, child: str | Path, *, allow_equal: 
     )
 
 
-def canonicalize(path: str | Path, *, must_exist: bool = False, directory: bool | None = None) -> CanonicalPath:
+def _validated_absolute_path(path: str | Path) -> Path:
     raw = os.fspath(path)
     if "\x00" in raw or not raw:
         raise PathSafetyError("path is empty or contains NUL")
@@ -151,9 +159,12 @@ def canonicalize(path: str | Path, *, must_exist: bool = False, directory: bool 
     for component in candidate.parts:
         if component not in (candidate.anchor, ""):
             _check_component(component)
-    for existing in _existing_components(candidate):
-        if _is_reparse(existing):
-            raise PathSafetyError(f"reparse point is not allowed: {existing}")
+    return candidate
+
+
+def canonicalize(path: str | Path, *, must_exist: bool = False, directory: bool | None = None) -> CanonicalPath:
+    candidate = _validated_absolute_path(path)
+    _check_existing_components(candidate)
     if must_exist and not candidate.exists():
         raise PathSafetyError(f"path does not exist: {candidate}")
     if directory is True and candidate.exists() and not candidate.is_dir():
@@ -163,13 +174,15 @@ def canonicalize(path: str | Path, *, must_exist: bool = False, directory: bool 
     return CanonicalPath(candidate, windows_key(candidate))
 
 
-def assert_no_reparse_tree(root: str | Path) -> None:
+def assert_no_reparse_tree(root: str | Path, *, on_entry: Callable[[], None] | None = None) -> None:
     canonical = canonicalize(root, must_exist=True, directory=True).value
     stack = [canonical]
     while stack:
         current = stack.pop()
         with os.scandir(current) as entries:
             for entry in entries:
+                if on_entry is not None:
+                    on_entry()
                 child = Path(entry.path)
                 if _is_reparse(child):
                     raise PathSafetyError(f"reparse point found: {child}")
@@ -178,11 +191,26 @@ def assert_no_reparse_tree(root: str | Path) -> None:
 
 
 def ensure_within(root: str | Path, child: str | Path) -> Path:
-    root_path = canonicalize(root).value
-    child_path = canonicalize(child).value
-    if not windows_path_is_within(root_path, child_path):
-        raise PathSafetyError(f"path escapes root: {child_path}")
+    root_path = _validated_absolute_path(root)
+    child_path = _validated_absolute_path(child)
+    # Walking the child already inspects every exact ancestor. For different
+    # spellings, retain the ordinal comparison and inspect both paths.
+    if child_path.parts[:len(root_path.parts)] != root_path.parts:
+        if not windows_path_is_within(root_path, child_path):
+            raise PathSafetyError(f"path escapes root: {child_path}")
+        _check_existing_components(root_path)
+    _check_existing_components(child_path)
     return child_path
+
+
+def same_file_identity(path: Path, original: os.stat_result | None) -> bool:
+    """A temporary name alone does not authorize cleanup of its current contents."""
+    if original is None:
+        return False
+    try:
+        return os.path.samestat(original, path.lstat())
+    except OSError:
+        return False
 
 
 def safe_relative_path(value: str) -> str:
@@ -258,33 +286,81 @@ def detect_annotation_collisions(relative_image_paths: Iterable[str]) -> None:
         collision_db.close()
 
 
-def read_annotation_state(path: str | Path) -> str:
+class AnnotationTextCheck:
+    """Validate strict UTF-8 through EOF and ignore only one complete leading BOM."""
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
+        self._start = True
+        self._nonblank = False
+
+    def nonblank(self, chunk: bytes) -> bool:
+        # An empty final chunk must reach the decoder, including after nonblank text.
+        # The utf-8-sig incremental decoder silently accepts a partial BOM at EOF.
+        text = self._decoder.decode(chunk, final=not chunk)
+        if text and self._start:
+            text = text.removeprefix("\ufeff")
+            self._start = False
+        self._nonblank = self._nonblank or bool(text.strip())
+        return self._nonblank
+
+
+@dataclass(frozen=True)
+class AnnotationSnapshot:
+    size: int | None
+    sha256: str | None
+
+    @property
+    def state(self) -> Literal["nonblank", "missing_or_blank"]:
+        return "nonblank" if self.sha256 is not None else "missing_or_blank"
+
+
+def read_annotation_snapshot(path: str | Path) -> AnnotationSnapshot:
+    """Read state, byte count and digest from the same bounded stream."""
     target = Path(path)
-    if not target.exists():
-        return "missing_or_blank"
-    if not target.is_file():
-        raise PathSafetyError(f"annotation path is not a file: {path}")
-    data = target.read_bytes()
-    if not data:
-        return "missing_or_blank"
     try:
-        text = data.decode("utf-8-sig")
+        info = target.lstat()
+    except FileNotFoundError:
+        return AnnotationSnapshot(None, None)
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise PathSafetyError(f"annotation path is not a regular file: {path}")
+    digest = hashlib.sha256()
+    text = AnnotationTextCheck()
+    size = 0
+    try:
+        with target.open("rb") as handle:
+            while True:
+                chunk = handle.read(64 * 1024)
+                nonblank = text.nonblank(chunk)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+            if size != info.st_size or stat_fingerprint(os.fstat(handle.fileno())) != stat_fingerprint(info):
+                raise PathSafetyError(f"annotation changed during scan: {path}")
     except UnicodeDecodeError as exc:
         raise PathSafetyError(f"annotation is not strict UTF-8: {path}") from exc
-    return "missing_or_blank" if not text.strip() else "nonblank"
+    return AnnotationSnapshot(size, digest.hexdigest() if nonblank else None)
+
+
+def read_annotation_state(path: str | Path) -> str:
+    return read_annotation_snapshot(path).state
 
 
 def sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
+        block = memoryview(bytearray(32 * 1024))
+        while count := handle.readinto(block):
+            digest.update(block[:count])
     return digest.hexdigest()
 
 
 def file_fingerprint(path: str | Path) -> dict[str, int | str]:
-    target = Path(path)
-    info = target.stat()
+    return stat_fingerprint(Path(path).stat())
+
+
+def stat_fingerprint(info: os.stat_result) -> dict[str, int | str]:
     return {
         "file_id": f"{getattr(info, 'st_dev', 0)}:{getattr(info, 'st_ino', 0)}",
         "size": info.st_size,
@@ -292,32 +368,72 @@ def file_fingerprint(path: str | Path) -> dict[str, int | str]:
     }
 
 
-def replace_with_sharing_retry(source: str | Path, destination: str | Path) -> None:
+def manifest_image_matches(dataset: Path, row: sqlite3.Row) -> bool:
+    """Check the identity captured for the working dataset, including full-copy rebinding."""
+    relative = safe_relative_path(str(row["relative_image_path"]))
+    actual = file_fingerprint(dataset / Path(relative.replace("\\", os.sep)))
+    return (
+        actual["file_id"] == row["image_file_id"]
+        and actual["size"] == row["image_size"]
+        and actual["mtime_ns"] == row["image_mtime_ns"]
+    )
+
+
+def checked_manifest_image(dataset: Path, row: sqlite3.Row, *, check_readable: bool = False) -> Path:
+    """Resolve a sample under its own root and reject changes since workspace preparation."""
+    relative = safe_relative_path(str(row["relative_image_path"]))
+    image = ensure_within(dataset, dataset / Path(relative.replace("\\", os.sep)))
+    if not manifest_image_matches(dataset, row):
+        raise ImageIdentityError("source image identity changed after preflight")
+    if check_readable:
+        with image.open("rb") as stream:
+            if not stream.read(1):
+                raise OSError("source image is empty")
+    return image
+
+
+def replace_with_sharing_retry(
+    source: str | Path, destination: str | Path, *, own_temporary: bool = False,
+) -> None:
     source, destination = long_path(source), long_path(destination)
     for attempt in range(5):
         try:
             os.replace(source, destination)
             return
         except PermissionError as exc:
-            if os.name != "nt" or getattr(exc, "winerror", None) != 32 or attempt == 4:
+            code = getattr(exc, "winerror", None)
+            # A freshly closed, private temporary may still be held briefly by
+            # a file scanner. Keep ordinary access failures fail-fast.
+            transient = code in {32, 33} or (own_temporary and code == 5)
+            if os.name != "nt" or not transient or attempt == 4:
                 raise
             time.sleep(0.05)
 
 
 def atomic_write_bytes(root: str | Path, relative_path: str, data: bytes) -> Path:
-    root_path = canonicalize(root, must_exist=True, directory=True).value
+    return atomic_write_stream(root, relative_path, lambda handle: handle.write(data))
+
+
+def atomic_write_stream(root: str | Path, relative_path: str, write: Callable[[BinaryIO], object]) -> Path:
+    """Publish only after the caller has written and verified the temporary file."""
+    # One fresh walk of the destination covers the root and all ancestors.
+    # Recheck the directory after creation, before opening a temporary.
+    root_path = _validated_absolute_path(root)
     safe = safe_relative_path(relative_path)
     destination = ensure_within(root_path, root_path / Path(safe.replace("\\", os.sep)))
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not root_path.is_dir():
+        raise PathSafetyError(f"write root is not an existing directory: {root_path}")
+    if not destination.parent.is_dir():
+        destination.parent.mkdir(parents=True, exist_ok=True)
     if _is_reparse(destination.parent):
         raise PathSafetyError(f"destination parent is a reparse point: {destination.parent}")
     fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp", dir=long_path(destination.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            write(handle)
             handle.flush()
             os.fsync(handle.fileno())
-        replace_with_sharing_retry(temporary, destination)
+        replace_with_sharing_retry(temporary, destination, own_temporary=True)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

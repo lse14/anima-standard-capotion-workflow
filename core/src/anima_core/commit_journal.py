@@ -95,7 +95,7 @@ class CommitJournal:
         if set(value) != expected_fields:
             raise CommitJournalError("commit journal fields are invalid")
         allowed_states = LEGACY_STATES if schema_version == 1 else STATES
-        if value["jobId"] != job_id or value["state"] not in allowed_states:
+        if value["jobId"] != job_id or not isinstance(value["state"], str) or value["state"] not in allowed_states:
             raise CommitJournalError("commit journal identity is invalid")
         try:
             dataset=canonicalize(value["datasetRoot"],must_exist=False,directory=True).value; staging=canonicalize(value["stagingRoot"],must_exist=False,directory=True).value; rollback=canonicalize(value["rollbackRoot"],must_exist=False,directory=True).value; backup=canonicalize(value["backupZip"],must_exist=False,directory=False).value
@@ -115,7 +115,10 @@ class CommitJournal:
                 and staging.name == "restore-stage"
                 and rollback.name == "restore-rollback"
                 and (
-                    backup.parent == workspace.backup_root(job_id)
+                    windows_paths_equal(backup, workspace.backup_zip(job_id))
+                    or (job_id.startswith("restore-") and windows_paths_equal(
+                        backup, workspace.backup_zip(job_id.removeprefix("restore-")),
+                    ))
                     or backup.parent == expected_backup_directory
                 )
             )
@@ -140,6 +143,19 @@ class CommitJournal:
         journal._validate_version_fields()
         return journal
 
+    def has_export_paths(self, dataset: Path) -> bool:
+        """Reading older journals is allowed. A switch requires exact task-owned paths."""
+        if not windows_paths_equal(self.dataset_root, dataset):
+            return False
+        workspace = DatasetWorkspace.for_dataset(dataset, must_exist=False)
+        actual = (self.staging_root, self.rollback_root, self.backup_zip)
+        modern = (workspace.stage_root(self.job_id), workspace.rollback_root(self.job_id),
+                  workspace.backup_zip(self.job_id))
+        return any(
+            all(windows_paths_equal(path, target) for path, target in zip(actual, expected))
+            for expected in (modern, legacy_export_paths(dataset, self.job_id))
+        )
+
     def _validate_version_fields(self) -> None:
         if self.schema_version == 1:
             if self.state not in LEGACY_STATES or self.phase is not None or self.updated_at is not None:
@@ -147,7 +163,7 @@ class CommitJournal:
             return
         if self.schema_version != 2 or self.state not in STATES:
             raise CommitJournalError("commit journal identity is invalid")
-        if self.phase not in PHASES or self.phase not in STATE_PHASES[self.state]:
+        if not isinstance(self.phase, str) or self.phase not in PHASES or self.phase not in STATE_PHASES[self.state]:
             raise CommitJournalError("commit journal phase is invalid")
         if not isinstance(self.updated_at, str) or not self.updated_at.endswith("Z"):
             raise CommitJournalError("commit journal timestamp is invalid")
@@ -175,13 +191,28 @@ class CommitJournal:
             value["updatedAt"] = self.updated_at
         return value
 
+def legacy_export_paths(dataset: Path, job_id: str) -> tuple[Path, Path, Path]:
+    token = job_id.replace("-", "")[:24]
+    if not token:
+        raise CommitJournalError("job id cannot identify an Export stage")
+    return (
+        dataset.parent / f".{dataset.name}.anima-stage-{token}",
+        dataset.parent / f".{dataset.name}.anima-rollback-{token}",
+        dataset.parent / f".{dataset.name}.anima-backups" / f"{job_id}.zip",
+    )
+
+
 def load(layout: OverlayLayout) -> CommitJournal | None:
-    path=layout.commit_journal_path()
-    if not path.exists(): return None
     try:
-        import json; value=json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc: raise CommitJournalError("commit journal is unreadable") from exc
-    return CommitJournal.from_value(value,job_id=layout.job_id)
+        value = layout.read_journal()
+    except OverlayError as exc:
+        raise CommitJournalError(str(exc)) from exc
+    if value is None:
+        return None
+    journal = CommitJournal.from_value(value, job_id=layout.job_id)
+    if not windows_paths_equal(journal.dataset_root, layout.dataset_root):
+        raise CommitJournalError("commit journal does not match the overlay dataset")
+    return journal
 
 def write(layout: OverlayLayout,journal: CommitJournal) -> Path:
     if journal.job_id!=layout.job_id or not windows_paths_equal(journal.dataset_root,layout.dataset_root): raise CommitJournalError("commit journal does not match overlay")
@@ -192,3 +223,24 @@ def recovery_action(journal: CommitJournal) -> Literal["finish_commit","restore_
     if journal.state in {"prepared","backup_verified","rollback_required"}: return "restore_rollback"
     if journal.state=="rollback_created": return "finish_commit"
     return "verify_committed"
+
+
+ExportRecoveryKind = Literal["manual_recommit", "automatic_switch_recovery", "resolved"]
+
+
+def classify_export_recovery(journal: CommitJournal) -> ExportRecoveryKind:
+    """Classify directory recovery without changing any filesystem state."""
+    if journal.state in {"prepared", "declared", "staging", "staged", "backup_verified"}:
+        # The dataset is renamed to the rollback path one statement before the
+        # journal records `rollback_created`. When a crash lands in that window the
+        # dataset is absent and its full old copy sits in the rollback directory, so
+        # the journal's own `recover()` can put it back; asking the user for a
+        # recommit there would refuse because a rollback directory exists.
+        if not journal.dataset_root.exists() and journal.rollback_root.exists():
+            return "automatic_switch_recovery"
+        return "manual_recommit"
+    if journal.state in {"rollback_created", "rollback_required"}:
+        return "automatic_switch_recovery"
+    if journal.state in {"committed", "rolled_back"}:
+        return "resolved"
+    raise CommitJournalError("commit journal has no supported recovery classification")

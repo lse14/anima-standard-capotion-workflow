@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import sys
 import unicodedata
 from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha256
 from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
 from .image import (
+    MAX_PIXELS,
+    SMALL_IMAGE_PIXELS,
     DecodedImage,
     OcrImageDecodeError,
     OcrImageTooLargeError,
@@ -310,6 +314,49 @@ def _decode_failure(item: OcrWorkItem, error: OcrImageDecodeError) -> dict[str, 
     )
 
 
+def _encoded_length(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+
+class _ResultBuffer:
+    """Account for each outcome once and reserve room for every image identity."""
+
+    def __init__(self) -> None:
+        self._outcomes: dict[tuple[int, str], dict[str, object]] = {}
+        self._savings: list[tuple[int, tuple[int, str]]] = []
+        self._size = _encoded_length(process_result([]))
+
+    def add(self, item: OcrWorkItem, outcome: dict[str, object]) -> None:
+        key = (item.sample_id, item.lease_id)
+        image = outcome["image"]
+        assert isinstance(image, dict)
+        width, height = int(image["width"]), int(image["height"])
+        try:
+            size = _encoded_length(outcome)
+        except (TypeError, ValueError, RecursionError):
+            outcome = _inference_failure(item, width, height, message=OUTPUT_ENCODING_FAILURE_MESSAGE)
+            size = _encoded_length(outcome)
+        if outcome["status"] == "success":
+            failure = _inference_failure(item, width, height, message=OUTPUT_SIZE_FAILURE_MESSAGE)
+            saving = size - _encoded_length(failure)
+            if saving > 0:
+                heapq.heappush(self._savings, (-saving, key))
+        self._size += int(bool(self._outcomes)) + size
+        self._outcomes[key] = outcome
+        # A large early result must not prevent the remaining, small outcomes
+        # from fitting. Replace only whole results with an explicit failure.
+        while self._size > MAX_OUTPUT_PAYLOAD_BYTES and self._savings:
+            delta, large_key = heapq.heappop(self._savings)
+            large = self._outcomes[large_key]
+            large.update(status="failed", items=[], error={
+                "code": "ocr_inference_failed", "message": OUTPUT_SIZE_FAILURE_MESSAGE, "retriable": True,
+            })
+            self._size += delta
+
+    def result(self, items: tuple[OcrWorkItem, ...]) -> dict[str, object]:
+        return process_result([self._outcomes[(item.sample_id, item.lease_id)] for item in items])
+
+
 class OcrWorker:
     def __init__(self, *, model_factory: ModelFactory = create_paddle_engine) -> None:
         self._model_factory = model_factory
@@ -367,64 +414,6 @@ class OcrWorker:
             result.update({"requestedDevice": hello.requested_device, "observedDevice": observed, **evidence})
         return result
 
-    def _process_item(self, item: OcrWorkItem) -> dict[str, object]:
-        if self.model is None:
-            raise OcrWorkerInitializationError("OCR worker is not initialized")
-        try:
-            decoded = decode_and_verify(item)
-        except OcrImageTooLargeError as exc:
-            return _oversize_failure(item, exc.width, exc.height)
-        except OcrImageDecodeError as exc:
-            return _decode_failure(item, exc)
-        try:
-            results = self.model.predict(decoded.image)
-            if len(results) != 1:
-                raise OcrInferenceError("PaddleOCR must return one result per image")
-        except OcrModelError:
-            return _inference_failure(
-                item,
-                decoded.width,
-                decoded.height,
-                message=MODEL_INFERENCE_FAILURE_MESSAGE,
-            )
-        except Exception:
-            return _inference_failure(
-                item,
-                decoded.width,
-                decoded.height,
-                message=UNEXPECTED_FAILURE_MESSAGE,
-            )
-        try:
-            raw_items = _raw_items(results[0], decoded)
-            verify_source_fingerprint(item)
-        except OcrSourceFingerprintError:
-            raise
-        except OcrInferenceError:
-            return _inference_failure(
-                item,
-                decoded.width,
-                decoded.height,
-                message=MODEL_OUTPUT_FAILURE_MESSAGE,
-            )
-        except Exception:
-            return _inference_failure(
-                item,
-                decoded.width,
-                decoded.height,
-                message=UNEXPECTED_FAILURE_MESSAGE,
-            )
-        if not raw_items:
-            return {
-                **_identity(item, decoded.width, decoded.height),
-                "status": "no_text",
-                "items": [],
-            }
-        return {
-            **_identity(item, decoded.width, decoded.height),
-            "status": "success",
-            "items": raw_items,
-        }
-
     def _process_prediction(
         self,
         item: OcrWorkItem,
@@ -462,64 +451,83 @@ class OcrWorker:
             "items": raw_items,
         }
 
+    def _predict_group(
+        self, group: list[tuple[OcrWorkItem, DecodedImage]], results: _ResultBuffer,
+    ) -> None:
+        assert self.model is not None
+        try:
+            predictions = self.model.predict_batch([decoded.image for _, decoded in group])
+            if len(predictions) != len(group):
+                raise OcrInferenceError("PaddleOCR returned the wrong number of image results")
+        except Exception:
+            predictions = [None] * len(group)
+        for (item, decoded), prediction in zip(group, predictions, strict=True):
+            if prediction is None:
+                outcome = _inference_failure(item, decoded.width, decoded.height, message=MODEL_INFERENCE_FAILURE_MESSAGE)
+            else:
+                outcome = self._process_prediction(item, decoded, prediction)
+            results.add(item, outcome)
+
     def process(self, payload: object) -> dict[str, object]:
         if self.model is None or self.hello is None:
             raise OcrWorkerInitializationError("OCR worker is not initialized")
         request = parse_process(payload)
-        outcomes_by_identity: dict[tuple[int, str], dict[str, object]] = {}
-        decoded_items: list[tuple[OcrWorkItem, DecodedImage]] = []
-        for item in request.items:
-            try:
-                decoded_items.append((item, decode_and_verify(item)))
-            except OcrImageTooLargeError as exc:
-                outcomes_by_identity[(item.sample_id, item.lease_id)] = _oversize_failure(item, exc.width, exc.height)
-            except OcrImageDecodeError as exc:
-                outcomes_by_identity[(item.sample_id, item.lease_id)] = _decode_failure(item, exc)
+        results = _ResultBuffer()
+        pending: list[tuple[OcrWorkItem, DecodedImage]] = []
+        pixels = 0
 
-        predictions: list[object | None] = []
-        if decoded_items:
-            try:
-                predictions = self.model.predict_batch([decoded.image for _, decoded in decoded_items])
-                if len(predictions) != len(decoded_items):
-                    raise OcrInferenceError("PaddleOCR returned the wrong number of image results")
-            except OcrModelError:
-                predictions = [None] * len(decoded_items)
-            except Exception:
-                predictions = [None] * len(decoded_items)
+        def flush(count: int) -> None:
+            group = pending[:count]
+            self._predict_group(group, results)
+            for _, decoded in group:
+                decoded.image.close()
+            del pending[:count]
 
-        for (item, decoded), prediction in zip(decoded_items, predictions, strict=True):
-            if prediction is None:
-                outcomes_by_identity[(item.sample_id, item.lease_id)] = _inference_failure(
-                    item,
-                    decoded.width,
-                    decoded.height,
-                    message=MODEL_INFERENCE_FAILURE_MESSAGE,
-                )
-            else:
-                outcomes_by_identity[(item.sample_id, item.lease_id)] = self._process_prediction(item, decoded, prediction)
+        reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-read")
+        ahead: Future[DecodedImage] | None = None
 
-        outcomes: list[dict[str, object]] = []
-        for item in request.items:
-            outcome = outcomes_by_identity[(item.sample_id, item.lease_id)]
-            candidate = [*outcomes, outcome]
-            try:
-                encoded = json.dumps(
-                    {"schemaVersion": 1, "payloadType": "ocr_process_result", "items": candidate},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                ).encode("utf-8")
-            except (TypeError, UnicodeEncodeError, ValueError):
-                outcome = _inference_failure(item, 1, 1, message=OUTPUT_ENCODING_FAILURE_MESSAGE)
-                encoded = b""
-            if len(encoded) > MAX_OUTPUT_PAYLOAD_BYTES:
-                image = outcome["image"]
-                assert isinstance(image, dict)
-                outcome = _inference_failure(
-                    item,
-                    int(image["width"]),
-                    int(image["height"]),
-                    message=OUTPUT_SIZE_FAILURE_MESSAGE,
-                )
-            outcomes.append(outcome)
-        return process_result(outcomes)
+        def prefetch(index: int) -> None:
+            nonlocal ahead
+            if ahead is None and index + 1 < len(request.items):
+                ahead = reader.submit(decode_and_verify, request.items[index + 1])
+
+        try:
+            for index, item in enumerate(request.items):
+                try:
+                    if ahead is not None:
+                        current, ahead = ahead, None
+                        decoded = current.result()
+                    else:
+                        # Do not grow the window while holding a partial group of large images.
+                        if pixels <= SMALL_IMAGE_PIXELS:
+                            prefetch(index)
+                        decoded = decode_and_verify(item)
+                except OcrImageTooLargeError as exc:
+                    results.add(item, _oversize_failure(item, exc.width, exc.height))
+                    continue
+                except OcrImageDecodeError as exc:
+                    results.add(item, _decode_failure(item, exc))
+                    continue
+                # Keep the frozen module claim and text tuning unchanged. Bound
+                # each image list by the same pixel budget as one large image.
+                pending.append((item, decoded))
+                area = decoded.width * decoded.height
+                if pixels and pixels + area > MAX_PIXELS:
+                    if area <= SMALL_IMAGE_PIXELS:
+                        prefetch(index)
+                    flush(len(pending) - 1)
+                    pixels = 0
+                pixels += area
+                if pixels >= MAX_PIXELS:
+                    prefetch(index)
+                    flush(len(pending))
+                    pixels = 0
+            if pending:
+                flush(len(pending))
+        finally:
+            reader.shutdown(wait=True, cancel_futures=True)
+            if ahead is not None and not ahead.cancelled() and ahead.exception() is None:
+                ahead.result().image.close()
+            for _, decoded in pending:
+                decoded.image.close()
+        return results.result(request.items)

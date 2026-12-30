@@ -67,10 +67,14 @@ def _parse(raw: bytes | None) -> object | None:
     if not text.strip():
         return None
     try:
-        return json.loads(text, object_pairs_hook=_no_duplicate_object, parse_constant=_reject_nonfinite)
+        value = json.loads(text, object_pairs_hook=_no_duplicate_object, parse_constant=_reject_nonfinite)
+        if "\\ud" in text or "\\uD" in text:
+            # json.loads accepts unpaired surrogate escapes that cannot be published as UTF-8.
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
     except RawE621JsonError:
         raise
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RawE621JsonError("raw E621 JSON is invalid") from exc
 
 

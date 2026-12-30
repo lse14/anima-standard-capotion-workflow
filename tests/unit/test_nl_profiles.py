@@ -4,6 +4,10 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 import sys
@@ -42,6 +46,113 @@ class NlApiProfileStoreTests(unittest.TestCase):
             self.assertIn("credential-1", stored)
             self.assertNotIn("Bearer", stored)
             self.assertNotIn("apiKey", stored)
+
+    def test_concurrent_edits_cannot_both_consume_the_same_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor(2) as pool:
+            path = Path(temporary) / "profiles.json"
+            first, second = NlApiProfileStore(path), NlApiProfileStore(path)
+            original = first.save(NlApiProfile("source", "https://example.test", "original", None, "ref"))
+            ready, release, started, finished = (threading.Event() for _ in range(4))
+            publish = first._write
+
+            def slow_publish(*args):
+                ready.set()
+                self.assertTrue(release.wait(10))
+                publish(*args)
+
+            def other_save():
+                started.set()
+                try:
+                    return second.save(replace(original, model="second"), expected_revision=1)
+                finally:
+                    finished.set()
+
+            with patch.object(first, "_write", side_effect=slow_publish):
+                future = pool.submit(first.save, replace(original, model="first"), expected_revision=1)
+                try:
+                    self.assertTrue(ready.wait(5))
+                    other = pool.submit(other_save)
+                    self.assertTrue(started.wait(5))
+                    finished.wait(0.3)
+                finally:
+                    release.set()
+                self.assertEqual(2, future.result(timeout=5).revision)
+                with self.assertRaisesRegex(NlProfileError, "profile_revision_conflict"):
+                    other.result(timeout=5)
+            self.assertEqual("first", second.load_all()[0].model)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop sessions")
+    def test_separate_control_processes_recheck_the_profile_revision_after_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "profiles.json"
+            first = NlApiProfileStore(path)
+            original = first.save(NlApiProfile("source", "https://example.test", "original", None, "ref"))
+            publish = first._write
+            command = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from anima_core.nl_profiles import NlApiProfile, NlApiProfileStore, NlProfileError
+store = NlApiProfileStore(sys.argv[2])
+Path(sys.argv[3]).touch()
+try:
+    store.save(NlApiProfile("source", "https://example.test", "second", None, "ref"), expected_revision=1)
+except NlProfileError as exc:
+    print(str(exc))
+else:
+    print("saved")
+"""
+            marker = path.with_suffix(".ready")
+            children = []
+
+            def slow_publish(*args):
+                import time
+                child = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-X", "utf8", "-c", command, str(ROOT / "core" / "src"), str(path), str(marker)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                )
+                children.append(child)
+                deadline = time.monotonic() + 15
+                while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists())
+                try:
+                    child.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    pass
+                publish(*args)
+
+            try:
+                with patch.object(first, "_write", side_effect=slow_publish):
+                    first.save(replace(original, model="first"), expected_revision=1)
+                out, err = children[0].communicate(timeout=15)
+                self.assertEqual(0, children[0].returncode, err)
+                self.assertEqual("profile_revision_conflict", out.strip())
+                self.assertEqual("first", first.load_all()[0].model)
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+
+    def test_save_rejects_invalid_records_and_preserves_unowned_temporary_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "profiles.json"
+            store = NlApiProfileStore(path)
+            original = store.save(NlApiProfile("source", "https://example.test", "model", None, "ref"))
+            snapshot = store.snapshot_document()
+            for invalid in (replace(original, model=" "), replace(original, name="图" * 100)):
+                with self.assertRaises(NlProfileError):
+                    store.save(invalid)
+                self.assertEqual(snapshot, path.read_bytes())
+            sentinels = (path.with_suffix(".json.tmp"), path.with_suffix(".json.rollback.tmp"))
+            for candidate in sentinels:
+                candidate.write_bytes(b"unrelated")
+            store.save(replace(original, model="new"), expected_revision=1)
+            store.restore_document(snapshot)
+            self.assertEqual(snapshot, path.read_bytes())
+            for candidate in sentinels:
+                self.assertEqual(b"unrelated", candidate.read_bytes())
 
     def test_rejects_secret_shaped_regular_profile_field(self) -> None:
         with self.assertRaises(NlProfileError):

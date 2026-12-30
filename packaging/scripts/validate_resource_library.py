@@ -10,6 +10,7 @@ from pathlib import Path
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(REPOSITORY_ROOT / "core" / "src"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "shared" / "anima_dictionary"))
 
 from anima_core.resource_catalog import ResourceCatalog, verify_tagger_dictionary_compatibility
 from copy_resource_library import assert_no_local_only_leaks

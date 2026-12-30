@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -47,6 +48,12 @@ from anima_core.token_budget_protocol import validate_token_budget_outcome
 
 
 class PipelineTests(unittest.TestCase):
+    def _wait_for_real_workers(self, pipeline, job_id):
+        deadline = time.monotonic() + 30
+        while pipeline.is_running(job_id) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(pipeline.is_running(job_id), "worker pipeline did not exit within 30 seconds")
+
     @staticmethod
     def _control_job_config(root: Path) -> dict[str, object]:
         config = JobConfig(
@@ -303,10 +310,15 @@ class PipelineTests(unittest.TestCase):
 
     def test_v7_gpu_probe_runs_a_synchronized_cuda_matrix_operation(self) -> None:
         launch = SimpleNamespace(interpreter=Path("gpu-runtime-python.exe"), environment={"PATH": "runtime-bin"})
-        completed = SimpleNamespace(returncode=0, stdout='{"totalVramBytes":8589934592}', stderr="")
+        from io import BytesIO
+        from anima_core import ocr_cuda_probe
 
-        with patch("anima_core.pipeline_dispatch.subprocess.run", return_value=completed) as run:
-            total = PipelineService._probe_ocr_gpu_runtime(launch, ROOT)
+        service = PipelineService(ROOT / "unused.db", install_root=ROOT / ".runtime-build")
+        with patch("anima_core.ocr_cuda_probe.subprocess.Popen") as run:
+            process = run.return_value.__enter__.return_value
+            process.stdout = BytesIO(b'{"totalVramBytes":8589934592}')
+            process.returncode = process.poll.return_value = 0
+            total = service._probe_ocr_gpu_runtime(launch, ROOT)
 
         self.assertEqual(8589934592, total)
         command = run.call_args.args[0]
@@ -322,13 +334,18 @@ class PipelineTests(unittest.TestCase):
         self.assertLess(probe.index("paddle.device.synchronize"), probe.index(".numpy()"))
         self.assertEqual(1, probe.count("print("))
         self.assertIn("print(json.dumps({'totalVramBytes'", probe)
-        self.assertEqual(15, run.call_args.kwargs["timeout"])
-        self.assertLessEqual(len(completed.stdout), 1024)
+        self.assertEqual(120, ocr_cuda_probe._PROBE_TIMEOUT)
+        self.assertLessEqual(process.wait.call_args.kwargs["timeout"], 0.25)
+        self.assertEqual(ocr_cuda_probe.subprocess.DEVNULL, run.call_args.kwargs["stderr"])
+        self.assertLessEqual(process.stdout.tell(), 1024)
 
-        overlong = SimpleNamespace(returncode=0, stdout="x" * 1025, stderr="")
-        with patch("anima_core.pipeline_dispatch.subprocess.run", return_value=overlong):
+        with patch("anima_core.ocr_cuda_probe.subprocess.Popen") as run:
+            process = run.return_value.__enter__.return_value
+            process.stdout = BytesIO(b"x" * 1_000_000)
+            process.returncode = process.poll.return_value = 0
             with self.assertRaisesRegex(PipelineError, "CUDA OCR runtime is unavailable"):
-                PipelineService._probe_ocr_gpu_runtime(launch, ROOT)
+                service._probe_ocr_gpu_runtime(launch, ROOT)
+            self.assertEqual(1025, process.stdout.tell())
 
     def test_v7_repair_missing_parent_binding_is_reported_as_a_pipeline_error(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -508,6 +525,58 @@ class PipelineTests(unittest.TestCase):
         legacy = CommitJournal("job", "prepared", *paths)
         self.assertEqual("manual_recommit", classify(legacy))
 
+    def test_startup_quarantines_a_broken_journal_and_retains_the_dataset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job_id, dataset, layout, staging = self._interrupted_export_commit(
+                root, state="staged", phase="writing_backup",
+            )
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            try:
+                layout.commit_journal_path().write_text("{broken", encoding="utf-8")
+                with self.assertLogs("anima_core.export_recovery", level="ERROR"):
+                    pipeline.startup_recovery()
+                self.assertTrue((staging / "owned-stage.txt").exists())
+                self.assertTrue(dataset.is_dir())
+                database = StateDatabase.open(root / "state.db")
+                try:
+                    self.assertEqual("interrupted", database.get_job(job_id)["status"])
+                    self.assertIsNotNone(database.connection.execute(
+                        "SELECT 1 FROM dataset_claims WHERE job_id=?", (job_id,),
+                    ).fetchone())
+                finally:
+                    database.close()
+            finally:
+                pipeline.close()
+                preparation.close()
+
+    def test_startup_recovery_finishes_a_switch_and_releases_the_completed_workspace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job_id, dataset, layout, staging = self._interrupted_export_commit(
+                root, state="rollback_created", phase="switching_directories",
+            )
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            try:
+                journal = load_commit_journal(layout)
+                dataset.rename(journal.rollback_root)
+                pipeline.startup_recovery()
+                self.assertEqual("owned", (dataset / "owned-stage.txt").read_text(encoding="ascii"))
+                self.assertFalse(staging.exists())
+                self.assertFalse(layout.root.exists())
+                database = StateDatabase.open(root / "state.db")
+                try:
+                    self.assertEqual("succeeded", database.get_job(job_id)["status"])
+                    self.assertIsNone(database.get_job(job_id)["overlay_root"])
+                    self.assertIsNone(database.connection.execute(
+                        "SELECT 1 FROM dataset_claims WHERE job_id=?", (job_id,),
+                    ).fetchone())
+                finally:
+                    database.close()
+            finally:
+                pipeline.close()
+                preparation.close()
+
     def test_startup_recovery_preserves_every_pre_swap_stage(self) -> None:
         for state, phase in (
             ("declared", "creating_stage"),
@@ -594,6 +663,66 @@ class PipelineTests(unittest.TestCase):
         job_id = preparation.preflight(config.to_dict()).jobId
         preparation.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
         return preparation, job_id
+
+    def test_forced_cuda_start_serializes_only_the_selected_job(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from anima_core.lifecycle import JobOperationBusy
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job_id = self._prepared_ocr_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            entered, release = Event(), Event()
+
+            def delayed_probe(*_args):
+                entered.set()
+                release.wait(15)
+                raise PipelineError("stop after observation")
+
+            try:
+                with patch.object(pipeline, "_resolve_ocr_runtime", return_value=(object(), "fingerprint")), \
+                        patch.object(pipeline, "_probe_ocr_gpu_runtime", side_effect=delayed_probe) as probe, \
+                        ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(pipeline.start, job_id)
+                    try:
+                        self.assertTrue(entered.wait(10))
+                        self.assertFalse(pool.submit(pipeline.is_running, "different-job").result(timeout=2))
+                        with self.assertRaises(JobOperationBusy), pipeline.job_operations.claim(job_id):
+                            self.fail("discard must not overlap launch")
+                        with self.assertRaises(PipelineError):
+                            pool.submit(pipeline.start, job_id).result(timeout=2)
+                        self.assertEqual(probe.call_count, 1)
+                    finally:
+                        release.set()
+                    with self.assertRaisesRegex(PipelineError, "Choose Auto or CPU"):
+                        first.result(timeout=5)
+                with pipeline.job_operations.claim(job_id):
+                    self.assertFalse(pipeline.is_running(job_id))
+            finally:
+                preparation.close()
+
+    def test_start_rechecks_job_after_successful_cuda_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job_id = self._prepared_ocr_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+
+            def probe(*_args):
+                with closing(StateDatabase.open(root / "state.db")) as other:
+                    other.set_job_status(job_id, "interrupted")
+                return 8_589_934_592
+
+            try:
+                with patch.object(pipeline, "_resolve_ocr_runtime", return_value=(object(), "fingerprint")), \
+                        patch.object(pipeline, "_probe_ocr_gpu_runtime", side_effect=probe), \
+                        patch("anima_core.pipeline.threading.Thread.start") as start:
+                    with self.assertRaisesRegex(PipelineError, "prepared workspace|changed"):
+                        pipeline.start(job_id)
+                    start.assert_not_called()
+                self.assertFalse(pipeline.is_running(job_id))
+            finally:
+                preparation.close()
 
     def test_forced_cuda_start_gate_rejects_a_failed_probe_before_starting_a_thread(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -888,6 +1017,8 @@ class PipelineTests(unittest.TestCase):
                 database = StateDatabase.open(root / "state.db")
                 try:
                     self.assertEqual("succeeded_with_issues", database.get_job(job_id)["status"])
+                    self.assertNotIn(job_id, preparation._locks)
+                    self.assertEqual(0, database.connection.execute("SELECT COUNT(*) FROM dataset_claims").fetchone()[0])
                     self.assertIn(
                         "export", {str(row["module_id"]) for row in database.module_summaries(job_id)}
                     )
@@ -896,6 +1027,28 @@ class PipelineTests(unittest.TestCase):
                 finally:
                     database.close()
             finally:
+                preparation.close()
+
+    def test_completed_pipeline_releases_live_workspace_before_another_request(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job_id = self._dropout_only_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            database = StateDatabase.open(root / "state.db")
+            try:
+                lock = preparation._locks[job_id]
+                pipeline.start(job_id)
+                self._wait_for_real_workers(pipeline, job_id)
+                self.assertEqual("succeeded", database.get_job(job_id)["status"])
+                self.assertIsNone(database.get_job(job_id)["commit_journal_path"])
+                self.assertEqual(0, database.connection.execute("SELECT COUNT(*) FROM dataset_claims").fetchone()[0])
+                self.assertTrue(lock.released and lock.handle_closed)
+                self.assertFalse(lock.lock_path.exists())
+                self.assertNotIn(job_id, preparation._locks)
+                self.assertFalse(preparation.release_lock_for_history_deletion(job_id))
+            finally:
+                pipeline.close()
+                database.close()
                 preparation.close()
 
     def test_startup_recovery_freezes_active_jobs_and_sweeps_finished_claims(self) -> None:
@@ -954,6 +1107,29 @@ class PipelineTests(unittest.TestCase):
             finally:
                 preparation.close()
 
+    def test_recovery_refuses_a_valid_digest_that_belongs_to_a_different_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job, _dataset = self._interrupted_caption_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            pipeline._run = lambda *_args, **_kwargs: None
+            db = StateDatabase.open(root / "state.db")
+            try:
+                layout = OverlayLayout.open_existing(str(db.get_job(job)["overlay_root"]), job)
+                other, digest = layout.write_prepared("caption", "foreign-lease", ".txt", b"another sample")
+                relative = str(other.relative_to(layout.root)).replace("/", "\\")
+                db.connection.execute("UPDATE sample_state SET prepared_artifact_relative_path=?,prepared_artifact_sha256=? "
+                                      "WHERE job_id=? AND sample_id=1", (relative, digest, job))
+                with self.assertRaises(PipelineError):
+                    pipeline.recover_job(job, confirmed=True)
+                self.assertEqual(b"another sample", other.read_bytes())
+                self.assertFalse(layout.annotation_path("image", ".txt").exists())
+                self.assertEqual("prepared", db.get_sample_state(job, 1)["status"])
+            finally:
+                db.close()
+                pipeline.close()
+                preparation.close()
+
     def test_recovery_commits_real_prepared_overlay_before_resuming_current_module(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -975,6 +1151,187 @@ class PipelineTests(unittest.TestCase):
             finally:
                 pipeline.close()
                 preparation.close()
+
+    def test_restart_finishes_stopped_cancellation_without_losing_recovery_evidence(self):
+        from tests.unit.test_nl_runner import _observation, _projection
+        for stage in ("pending", "leased", "prepared", "request_started", "response_staged", "review_apply"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                job, _ = self._cancelled_caption_job(root)
+                text = "Saved before the worker stopped."
+                with closing(StateDatabase.open(root / "state.db")) as db:
+                    db.clear_cancellation_metadata(job)
+                    module = "nl" if stage in ("request_started", "response_staged") else "caption"
+                    if stage == "review_apply":
+                        module = "token_budget"
+                    db.set_job_status(job, "running", current_module_id=module)
+                    db.initialize_module_summary(job, module, total=1, status="running")
+                    layout = OverlayLayout.open_existing(str(db.get_job(job)["overlay_root"]), job)
+                    if stage != "prepared":
+                        review = stage == "review_apply"
+                        db.set_sample_state(job, 1, SampleRunState(
+                            sampleId=1, currentModuleId=module, attempt=1,
+                            status="request_started" if module == "nl" else "leased" if review else stage,
+                            leaseId=None if stage == "pending" else "crashed",
+                            workerInstanceId="token-budget-review" if review else "worker",
+                            leaseExpiresAt="2030-01-01T00:00:00Z",
+                        ))
+                        if review:
+                            db.set_job_status(job, "reviewing", current_module_id=module)
+                        elif stage == "response_staged":
+                            layout.write_annotation("image", ".json", serialize_annotation_json(_projection("")))
+                            db.stage_nl_response(job, 1, lease_id="crashed", nl=text,
+                                                 sha256=hashlib.sha256(text.encode()).hexdigest(), observation=_observation())
+                    db.begin_cancellation(job)
+                    evidence = dict(db.get_sample_state(job, 1))
+                with closing(PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")) as pipeline:
+                    pipeline.startup_recovery()
+                    pipeline.startup_recovery()
+                    plain = stage in ("pending", "leased")
+                    with closing(StateDatabase.open(root / "state.db")) as db:
+                        row = db.get_job(job)
+                        self.assertEqual("cancelled_recoverable" if plain else "interrupted", row["status"])
+                        self.assertEqual("reviewing" if stage == "review_apply" else "running", row["resume_status"])
+                        sample = dict(db.get_sample_state(job, 1))
+                        if plain:
+                            self.assertEqual("pending", sample["status"])
+                            self.assertIsNone(sample["lease_id"])
+                            continue
+                        self.assertEqual(evidence, sample)
+                    if stage == "review_apply":
+                        continue  # Its retry is covered by the review-specific tests.
+                    with patch("anima_core.pipeline_recovery.threading.Thread.start") as start:
+                        result = pipeline.recover_job(job, confirmed=True)
+                        pipeline._threads.pop(job, None)
+                    with closing(StateDatabase.open(root / "state.db")) as db:
+                        if stage == "request_started":
+                            start.assert_not_called()
+                            self.assertEqual(1, result["pendingApiDecisions"])
+                            self.assertEqual("request_started", db.get_sample_state(job, 1)["status"])
+                        else:
+                            start.assert_called_once()
+                            self.assertEqual(1, result["committedPrepared"])
+                            self.assertEqual("completed", db.get_sample_state(job, 1)["status"])
+                            self.assertIsNone(db.get_job(job)["cancel_requested_at"])
+                            if stage == "response_staged":
+                                self.assertEqual(text, json.loads(layout.annotation_path("image", ".json").read_bytes())["nl"])
+                                self.assertEqual(0, db.connection.execute("SELECT count(*) FROM staged_nl").fetchone()[0])
+
+    def _recoverable_module(self, root: Path, module: str, phase: str) -> str:
+        from anima_core.contracts import pipeline_module_ids
+        job_id, _ = self._cancelled_caption_job(root)
+        with closing(StateDatabase.open(root / "state.db")) as db:
+            db.clear_cancellation_metadata(job_id)
+            order = pipeline_module_ids(10)
+            for previous in order[:order.index(module)]:
+                db.initialize_module_summary(job_id, previous, total=1)
+                db.set_module_summary(job_id, previous, status="completed", completed=1, finished=True)
+            db.initialize_module_summary(job_id, module, total=1)
+            active = "exporting" if module == "export" else "running"
+            if phase == "prepaused":
+                db.set_module_summary(job_id, module, status="paused")
+                db.set_sample_state(job_id, 1, SampleRunState(
+                    sampleId=1, currentModuleId=order[order.index(module) - 1], status="completed", attempt=2,
+                ))
+                db.set_job_status(job_id, active, current_module_id=module)
+                db.set_job_status(job_id, "paused", current_module_id=module, resume_status=active)
+            else:
+                db.set_module_summary(job_id, module, status="running")
+                db.set_job_status(job_id, active, current_module_id=module)
+                db.set_sample_state(job_id, 1, SampleRunState(
+                    sampleId=1, currentModuleId=module, status="pending", attempt=2,
+                ))
+                if phase == "paused":
+                    db.pause_active_module(job_id, module, active_status=active)
+                elif phase == "reviewing":
+                    db.set_job_status(job_id, "reviewing", current_module_id=module)
+                elif phase == "cancelled":
+                    db.begin_cancellation(job_id)
+                    db.settle_cancellation(job_id)
+            db.mark_interrupted(job_id)
+        return job_id
+
+    def test_recovery_distinguishes_active_work_from_human_review(self):
+        for module in ("count_review", "token_budget"):
+            for phase in ("running", "cancelled", "paused", "reviewing"):
+                with self.subTest(module=module, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    job = self._recoverable_module(root, module, phase)
+                    with closing(PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")) as pipeline:
+                        with patch("anima_core.pipeline_recovery.threading.Thread.start") as start:
+                            result = pipeline.recover_job(job, confirmed=True)
+                            pipeline._threads.pop(job, None)
+                        if phase == "reviewing":
+                            self.assertEqual((False, "reviewing"), (result["started"], result["status"]))
+                            start.assert_not_called()
+                            continue
+                        self.assertEqual((True, "running"), (result["started"], result["status"]))
+                        start.assert_called_once()
+                        with closing(StateDatabase.open(root / "state.db")) as db:
+                            scheduler = BoundedScheduler(db)
+                            self.assertEqual("running", scheduler.start_module(job, module, enabled=True))
+                            self.assertEqual(2, db.get_sample_state(job, 1)["attempt"])
+                            leases = scheduler.claim_batch(job, module, "resumed", str(db.get_job(job)["config_hash"]))
+                            self.assertEqual([1], [lease.sampleId for lease in leases])
+
+    def test_interrupted_pauses_survive_dispatch_failure_and_cancellation(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                job = self._recoverable_module(root, "caption", "paused")
+
+                def fail_start():
+                    if cancelled:
+                        with closing(StateDatabase.open(root / "state.db")) as db:
+                            db.begin_cancellation(job)
+                    raise RuntimeError("no thread")
+
+                with closing(PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")) as pipeline:
+                    with patch("anima_core.pipeline_recovery.threading.Thread.start", side_effect=fail_start):
+                        with self.assertRaisesRegex(RuntimeError, "no thread"):
+                            pipeline.recover_job(job, confirmed=True)
+                    self.assertFalse(pipeline.is_running(job))
+                with closing(StateDatabase.open(root / "state.db")) as db:
+                    row = db.get_job(job)
+                    self.assertEqual("cancelling" if cancelled else "interrupted", row["status"])
+                    self.assertEqual("running", row["resume_status"])
+                    self.assertEqual("running" if cancelled else "paused", db.module_summary(job, "caption")["status"])
+
+    def test_interrupted_pauses_resume_the_current_summary_before_dispatch(self):
+        for module, phase in (("caption", "paused"), ("export", "paused"), ("replace", "prepaused")):
+            with self.subTest(module=module, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                job = self._recoverable_module(root, module, phase)
+                with closing(PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")) as pipeline:
+                    with patch("anima_core.pipeline_recovery.threading.Thread.start") as start:
+                        result = pipeline.recover_job(job, confirmed=True)
+                        pipeline._threads.pop(job, None)
+                    self.assertTrue(result["started"])
+                    start.assert_called_once()
+                    with closing(StateDatabase.open(root / "state.db")) as db:
+                        status = "pending" if phase == "prepaused" else "running"
+                        self.assertEqual(status, db.module_summary(job, module)["status"])
+                        self.assertEqual("running", BoundedScheduler(db).start_module(job, module, enabled=True))
+                        if phase != "prepaused":
+                            self.assertEqual(2, db.get_sample_state(job, 1)["attempt"])
+
+    def test_resume_finished_cursor_before_a_partially_initialized_successor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = self._recoverable_module(root, "classify", "running")
+            with closing(StateDatabase.open(root / "state.db")) as db:
+                # A previous build could commit a pending next queue while
+                # the job cursor still pointed at a finished predecessor.
+                db.set_module_summary(job, "classify", status="pending")
+                db.set_job_status(job, "running", current_module_id="caption")
+            with closing(PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")) as pipe:
+                with patch.object(pipe, "_run_module_with_restarts", return_value="paused") as work:
+                    pipe._run(job, resume_current=True)
+                    self.assertEqual("classify", work.call_args.args[3])
+                    work.assert_called_once()
+            with closing(StateDatabase.open(root / "state.db")) as db:
+                self.assertEqual("completed", db.module_summary(job, "caption")["status"])
+                self.assertEqual("running", db.module_summary(job, "classify")["status"])
 
     def test_recovery_target_status_is_derived_from_the_persisted_current_module(self) -> None:
         for module_id, expected_status in (
@@ -1162,6 +1519,41 @@ class PipelineTests(unittest.TestCase):
                 finally:
                     pipeline.close()
 
+    def test_manual_recovery_rejects_prepared_ocr_text_for_a_different_image_with_the_same_size(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job = self._prepared_ocr_job(root, device="cpu")
+            with closing(preparation), closing(StateDatabase.open(root / "state.db")) as db, closing(
+                PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            ) as pipeline:
+                scheduler = BoundedScheduler(db)
+                for name in ("caption", "classify", "replace"):
+                    scheduler.start_module(job, name, enabled=False)
+                scheduler.start_module(job, "ocr", enabled=True)
+                record = db.get_job(job)
+                lease, = scheduler.claim_batch(job, "ocr", "worker", record["config_hash"])
+                layout = OverlayLayout.open_existing(record["overlay_root"], job)
+                ocr = json.loads(record["config_json"])["ocr"]
+                payload = json.dumps({
+                    "schemaVersion": 1, "relativeImagePath": "image.png",
+                    "image": {"width": 3, "height": 3, "sizeBytes": (root / "dataset/image.png").stat().st_size,
+                              "sha256": "b" * 64},
+                    "status": "no_text", "items": [], "error": None,
+                    "engine": {"backend": "paddle", "resourceId": ocr["resourceId"],
+                               "resourceFingerprint": ocr["resourceFingerprint"]},
+                    "settings": {"llmMinConfidence": ocr["llmMinConfidence"],
+                                 "inference": dict(FIXED_OCR_INFERENCE_SETTINGS)},
+                }).encode()
+                prepared, digest = layout.write_ocr_prepared(lease.leaseId, payload)
+                scheduler.stage_prepared(lease, relative_path=str(prepared.relative_to(layout.root)), sha256=digest)
+                db.mark_interrupted(job)
+                with patch.object(pipeline, "_run") as resume, self.assertRaisesRegex(PipelineError, "OCR"):
+                    pipeline.recover_job(job, confirmed=True)
+                resume.assert_not_called()
+                self.assertEqual(payload, prepared.read_bytes())
+                self.assertFalse(layout.ocr_sidecar_path("image.png").exists())
+                self.assertEqual("prepared", db.get_sample_state(job, 1)["status"])
+
     def test_recovery_commits_or_reuses_prepared_ocr_sidecar_before_resuming(self) -> None:
         for already_committed in (False, True):
             with self.subTest(already_committed=already_committed), tempfile.TemporaryDirectory() as temporary:
@@ -1215,7 +1607,8 @@ class PipelineTests(unittest.TestCase):
                 pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
                 pipeline._run = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
                 try:
-                    result = pipeline.recover_job(job_id, confirmed=True)
+                    with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded sidecar read")):
+                        result = pipeline.recover_job(job_id, confirmed=True)
                     self.assertEqual((1, 0), (result["committedPrepared"], result["repeatedPrepared"]))
                     database = StateDatabase.open(root / "state.db")
                     try:
@@ -1356,6 +1749,44 @@ class PipelineTests(unittest.TestCase):
                 finally:
                     database.close()
             finally:
+                preparation.close()
+
+    def test_source_scan_rejects_an_incomplete_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job, _ = self._interrupted_caption_job(root)
+            db = StateDatabase.open(root / "state.db")
+            try:
+                db.connection.execute("UPDATE jobs SET sample_count=sample_count+1 WHERE job_id=?", (job,))
+                self.assertFalse(PipelineService._verify_source_fingerprints(db, job))
+                self.assertEqual("prepared", db.get_sample_state(job, 1)["status"])
+            finally:
+                db.close()
+                preparation.close()
+
+    def test_source_scan_is_per_job_and_reports_completed_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preparation, job, _ = self._interrupted_caption_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            pipeline._run = lambda *_args, **_kwargs: None
+            observed = []
+
+            def checking(*_args):
+                free = pipeline._lock.acquire(blocking=False)
+                if free:
+                    pipeline._lock.release()
+                observed.append((free, pipeline.file_progress.snapshot(job)))
+                return True
+
+            try:
+                with patch("anima_core.pipeline_recovery.manifest_image_matches", side_effect=checking):
+                    result = pipeline.recover_job(job, confirmed=True)
+                self.assertEqual([(True, {"phase": "recovery_images", "checked": 0, "total": 1})], observed)
+                self.assertTrue(result["started"])
+                self.assertIsNone(pipeline.file_progress.snapshot(job))
+            finally:
+                pipeline.close()
                 preparation.close()
 
     def test_recovery_rejects_changed_manifest_image_before_touching_prepared_output(self) -> None:
@@ -1537,11 +1968,7 @@ class PipelineTests(unittest.TestCase):
             pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
             try:
                 self.assertTrue(pipeline.resume(job_id))
-                for _ in range(500):
-                    if not pipeline.is_running(job_id):
-                        break
-                    time.sleep(0.01)
-                self.assertFalse(pipeline.is_running(job_id))
+                self._wait_for_real_workers(pipeline, job_id)
                 database = StateDatabase.open(root / "state.db")
                 try:
                     self.assertEqual("succeeded", database.get_job(job_id)["status"])
@@ -2102,28 +2529,46 @@ class PipelineTests(unittest.TestCase):
             finally:
                 database.close()
 
-            def gate_and_cancel(*_args: object) -> bool:
-                concurrent = StateDatabase.open(root / "state.db")
-                try:
-                    concurrent.begin_cancellation(job_id)
-                    concurrent.settle_cancellation(job_id)
-                finally:
-                    concurrent.close()
+            import threading
+            entered = threading.Event()
+            proceed = threading.Event()
+            calls = []
+
+            def gate(_database, _job_id, _config, progress) -> bool:
+                calls.append(threading.get_ident())
+                progress(10, 100)
+                entered.set()
+                proceed.wait(timeout=10)
                 return True
 
             pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
-            pipeline._token_budget_export_gate = gate_and_cancel  # type: ignore[method-assign]
+            pipeline._token_budget_export_gate = gate  # type: ignore[method-assign]
             try:
-                self.assertFalse(pipeline.resume(job_id))
-                self.assertFalse(pipeline.is_running(job_id))
+                self.assertTrue(pipeline.resume(job_id))
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertTrue(pipeline.is_running(job_id))
+                self.assertEqual(
+                    {"phase": "checking_budget", "checked": 10, "total": 100},
+                    pipeline.file_progress.snapshot(job_id),
+                )
+                self.assertNotEqual(threading.get_ident(), calls[0])
+                with self.assertRaises(PipelineError):
+                    pipeline.resume(job_id)
                 database = StateDatabase.open(root / "state.db")
                 try:
-                    self.assertEqual(("cancelled_recoverable", "token_budget"), (
-                        database.get_job(job_id)["status"], database.get_job(job_id)["current_module_id"],
-                    ))
+                    database.begin_cancellation(job_id)
+                    database.settle_cancellation(job_id)
+                    proceed.set()
+                    self._wait_for_real_workers(pipeline, job_id)
+                    self.assertEqual("cancelled_recoverable", database.get_job(job_id)["status"])
+                    self.assertIsNone(pipeline.file_progress.snapshot(job_id))
+                    self.assertEqual(1, len(calls))
+                    with self.assertRaises(KeyError):
+                        database.module_summary(job_id, "export")
                 finally:
                     database.close()
             finally:
+                proceed.set()
                 pipeline.close()
 
     def test_resume_rejects_settling_thread_before_persisted_state_changes(self) -> None:
@@ -2184,11 +2629,7 @@ class PipelineTests(unittest.TestCase):
             pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
             try:
                 pipeline.start(job_id)
-                for _ in range(500):
-                    if not pipeline.is_running(job_id):
-                        break
-                    time.sleep(0.01)
-                self.assertFalse(pipeline.is_running(job_id))
+                self._wait_for_real_workers(pipeline, job_id)
                 database = StateDatabase.open(root / "state.db")
                 try:
                     self.assertEqual("succeeded", database.get_job(job_id)["status"])
@@ -2253,11 +2694,7 @@ class PipelineTests(unittest.TestCase):
 
                     with patch("anima_core.pipeline.BoundedScheduler.start_module", new=recording_start_module):
                         pipeline.start(job_id)
-                        for _ in range(200):
-                            if not pipeline.is_running(job_id):
-                                break
-                            time.sleep(0.01)
-                    self.assertFalse(pipeline.is_running(job_id))
+                        self._wait_for_real_workers(pipeline, job_id)
                     database = StateDatabase.open(root / "state.db")
                     try:
                         self.assertEqual("succeeded", database.get_job(job_id)["status"])
@@ -2398,11 +2835,7 @@ class PipelineTests(unittest.TestCase):
             preparation.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
             pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
             pipeline.start(job_id)
-            for _ in range(100):
-                if not pipeline.is_running(job_id):
-                    break
-                time.sleep(0.01)
-            self.assertFalse(pipeline.is_running(job_id))
+            self._wait_for_real_workers(pipeline, job_id)
             database = StateDatabase.open(root / "state.db")
             try:
                 self.assertEqual("succeeded_with_issues", database.get_job(job_id)["status"])
@@ -2902,6 +3335,20 @@ class PipelineTests(unittest.TestCase):
                     database.close()
 
                 pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+                # A rejected recovery must not reclassify abandoned review leases.
+                for confirmed in (False, True):
+                    with self.subTest(confirmed=confirmed), patch.object(
+                        pipeline, "_verify_source_fingerprints", return_value=False,
+                    ) as verify:
+                        with self.assertRaisesRegex(RuntimeError, "confirmation|fingerprints"):
+                            pipeline.recover_job(job_id, confirmed=confirmed)
+                        self.assertEqual(int(confirmed), verify.call_count)
+                        database = StateDatabase.open(root / "state.db")
+                        try:
+                            state = database.get_sample_state(job_id, 1)
+                            self.assertEqual(("leased", lease.leaseId), (state["status"], state["lease_id"]))
+                        finally:
+                            database.close()
                 response = pipeline.recover_job(job_id, confirmed=True)
                 database = StateDatabase.open(root / "state.db")
                 try:

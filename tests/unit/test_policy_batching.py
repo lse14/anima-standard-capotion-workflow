@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -92,10 +93,58 @@ class PolicyBatchingTests(unittest.TestCase):
                     "imageFileId": None,
                 })
             items = parse_process({"schemaVersion": 1, "payloadType": "policy_process_request", "items": items_payload})
-            result = worker.process(items)
+            original_open = worker._open_image
+            opened = []
+            peaks = []
+
+            def track_open(item):
+                image = original_open(item)
+                opened.append(image)
+                live = 0
+                for current in opened:
+                    try:
+                        current.getpixel((0, 0))
+                    except ValueError:
+                        continue
+                    live += 1
+                peaks.append(live)
+                return image
+
+            with patch.object(worker, "_open_image", track_open):
+                result = worker.process(items)
             self.assertEqual("policy_batch_result", result["payloadType"])
             self.assertEqual([2, 2], scorer.batch_sizes)
             self.assertEqual(["prepared"] * 4, [item["status"] for item in result["outcomes"]])
+            self.assertLessEqual(max(peaks), 2)
+            for image in opened:
+                with self.assertRaises(ValueError):
+                    image.getpixel((0, 0))
+
+            # Exercise pixel pressure without allocating giant images. No
+            # inference call should hold two decoded 25 MP inputs at once.
+            large = []
+            class Image25MP:
+                width = height = 5000
+                closed = False
+                def close(self):
+                    self.closed = True
+            def open_large(item):
+                large.append(Image25MP())
+                return large[-1]
+            scorer.batch_sizes.clear()
+            with patch.object(worker, "_open_image", open_large):
+                result = worker.process(items)
+            self.assertEqual([1, 1, 1, 1], scorer.batch_sizes)
+            self.assertEqual(["prepared"] * 4, [item["status"] for item in result["outcomes"]])
+            self.assertTrue(all(image.closed for image in large))
+
+            (dataset / "1.json").write_bytes(b" " * 2_000_000)
+            (dataset / "2.json").write_bytes(b'{"tags":[],"tags":["duplicate"]}')
+            (dataset / "3.json").write_bytes(b'{"tags":' + b"[" * 2000 + b"]" * 2000 + b"}")
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded annotation read")):
+                result = worker.process(items)
+            self.assertEqual(["issue", "issue", "issue", "prepared"], [o["status"] for o in result["outcomes"]])
+            self.assertEqual(["policy_json_invalid"] * 3, [o["code"] for o in result["outcomes"][:3]])
 
 
 if __name__ == "__main__":

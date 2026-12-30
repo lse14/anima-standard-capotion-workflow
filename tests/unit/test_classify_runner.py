@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -241,6 +242,12 @@ class ClassifyRunnerTests(unittest.TestCase):
         )
 
     def test_v10_runner_sends_the_frozen_batch_and_settles_shuffled_item_outcomes(self) -> None:
+        self._check_classify_batches("solo, blue eyes", [3])
+
+    def test_large_escaped_txt_is_split_on_bytes_without_resetting_leases(self) -> None:
+        self._check_classify_batches("\\" * 200_000, [2, 1])
+
+    def _check_classify_batches(self, caption: str, expected_batches: list[int]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             dataset = root / "dataset"
@@ -278,7 +285,7 @@ class ClassifyRunnerTests(unittest.TestCase):
                 for sample_id in range(1, 4):
                     annotation_key = f"sample-{sample_id}"
                     (dataset / f"{annotation_key}.png").write_bytes(b"immutable-image")
-                    (dataset / f"{annotation_key}.txt").write_text("solo, blue eyes", encoding="utf-8")
+                    (dataset / f"{annotation_key}.txt").write_text(caption, encoding="utf-8")
                     samples.append({
                         "sample_id": sample_id,
                         "relative_image_path": f"{annotation_key}.png",
@@ -299,6 +306,7 @@ class ClassifyRunnerTests(unittest.TestCase):
                 scheduler.start_module("job-classify-batch", "caption", enabled=False, profile="e621")
                 scheduler.start_module("job-classify-batch", "classify", enabled=True, profile="e621")
                 transport = FakeBatchClassifyTransport(issue_sample_id=2)
+                scheduler.heartbeat = Mock(wraps=scheduler.heartbeat)
 
                 report = ClassifyRunner(
                     database,
@@ -308,16 +316,19 @@ class ClassifyRunnerTests(unittest.TestCase):
                     ClassifyOverlayWriter(database, layout, "job-classify-batch"),
                     job_id="job-classify-batch",
                     worker_instance_id="classify-worker-batch",
+                    clock=lambda: 0,
                     install_root=RESOURCE_ROOT,
                     resource_manifest_relative_path=RESOURCE_MANIFEST,
                     resource_fingerprint=FINGERPRINT,
                 ).run()
 
                 self.assertEqual(
-                    ("completed_with_issues", 2, 1, 1, 1),
+                    ("completed_with_issues", 2, 1, 1, len(expected_batches)),
                     (report.status, report.completed, report.failed, report.helloRequests, report.processRequests),
                 )
-                self.assertEqual([3], transport.batch_sizes)
+                self.assertEqual(expected_batches, transport.batch_sizes)
+                self.assertLessEqual(scheduler.heartbeat.call_count, len(expected_batches))
+                self.assertEqual([0, 3], [event["completed"] for event in database.event_page("job-classify-batch", 0)])
                 self.assertEqual([1, 2, 3], [item.sampleId for item in transport.items])
                 self.assertEqual("failed", database.get_sample_state("job-classify-batch", 2)["status"])
                 self.assertEqual(0, database.count_in_flight("job-classify-batch"))

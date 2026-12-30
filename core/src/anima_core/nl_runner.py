@@ -4,12 +4,11 @@ import hashlib
 import json
 import math
 import uuid
-from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Callable, Protocol
 
 from .artist_prompt import known_artist_handle
-from .classify_overlay import ClassifyJsonError, parse_annotation_json
+from .annotation_json import ClassifyJsonError, parse_annotation_json
 from .contracts import (
     CURRENT_JOB_CONFIG_SCHEMA_VERSION,
     MODULE_BATCH_SIZE_BOUNDS,
@@ -21,180 +20,33 @@ from .contracts import (
     SampleIssue,
     WorkLease,
     job_config_supports_caption_input_txt_mode,
+    local_nl_from_txt,
     job_config_supports_nl_v4,
     job_config_supports_ocr,
     job_config_supports_ocr_device,
     sha256_json,
 )
 from .db import StateDatabase
+from .db_nl_export import pending_api_decisions
 from .nl_length import character_name, stable_length_tier
 from .nl_overlay import NlOverlayWriter
 from .nl_protocol import NlOutcomeV1, NlProtocolError, parse_outcomes
+from .nl_runtime import (
+    DEFAULT_POLICY, WORKER_POLICY_KEYS, NlApiCredentials, nl_http_attempt_budget, nl_request_projection, request_policy,
+)
+from .nl_short_rewrite import build_short_rewrite_item
 from .ocr_overlay import OcrWorkingSidecarView
 from .ocr_sidecar import OcrSidecarError, compact_ocr_context, parse_ocr_sidecar, with_llm_threshold
 from .overlay import OverlayError, WorkingAnnotationView
-from .path_safety import PathSafetyError, ensure_within, safe_relative_path
-from .scheduler import BoundedScheduler, SchedulerError
+from .path_safety import ImageIdentityError, PathSafetyError, checked_manifest_image, ensure_within
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
 from .stdio_transport import StdioJsonlTransportError
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .worker_protocol import ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 RUNTIME_ID = "nl"
 OWNER = "nl"
 NONBLOCKING_TERMINAL_NL_CODES = frozenset({"nl_api_unavailable", "nl_response_invalid", "nl_response_format_invalid"})
-DEFAULT_POLICY = {
-    "concurrency": 3, "maxRequestsPerMinute": 60, "maxHttpAttempts": 10_000,
-    "mainAttempts": 3, "backupEnabled": False, "backupAttempts": 2,
-    "connectTimeoutSeconds": 10, "writeTimeoutSeconds": 30, "readTimeoutSeconds": 120,
-    "poolTimeoutSeconds": 30, "temperature": 0.7, "topP": 0.95, "maxTokens": 2048,
-    "maxImagePixels": 8_000_000, "maxImageSide": 4096, "jpegQuality": 95,
-    "maxEncodedImageBytes": 12_582_912, "maxJsonContextBytes": 262_144,
-    "maxResponseBodyBytes": 1_048_576, "maxNlBytes": 16_384,
-}
-WORKER_POLICY_KEYS = frozenset(DEFAULT_POLICY) - {"maxHttpAttempts"}
-
-
-def build_short_rewrite_item(
-    *,
-    sample_id: int,
-    lease_id: str,
-    relative_image_path: str,
-    image_path: str | None,
-    caption_preset: str,
-    primary_character_name: str | None,
-    user_supplement: str,
-    json_context: str | None,
-    ocr_context: dict[str, object] | None,
-    current_nl: str,
-    known_artist: str | None = None,
-) -> dict[str, object]:
-    """Build one v4 rewrite request without allowing dynamic text into instructions."""
-    maximum_context_bytes = DEFAULT_POLICY["maxJsonContextBytes"]
-    if type(maximum_context_bytes) is not int:
-        raise ValueError("short rewrite context bound is invalid")
-    if type(sample_id) is not int or sample_id < 1:
-        raise ValueError("short rewrite sample identity is invalid")
-    if not isinstance(lease_id, str) or not lease_id or "\x00" in lease_id or len(lease_id.encode("utf-8")) > 128:
-        raise ValueError("short rewrite lease identity is invalid")
-    try:
-        relative_image_path = safe_relative_path(relative_image_path)
-    except (PathSafetyError, TypeError) as exc:
-        raise ValueError("short rewrite image path is invalid") from exc
-    if image_path is not None and (
-        not isinstance(image_path, str)
-        or "\x00" in image_path
-        or len(image_path.encode("utf-8")) > 16_384
-        or not PureWindowsPath(image_path).is_absolute()
-    ):
-        raise ValueError("short rewrite image path is invalid")
-    if caption_preset not in NL_STANDARD_CAPTION_PRESETS | NL_MOSS_CAPTION_PRESETS:
-        raise ValueError("short rewrite caption preset is invalid")
-    if caption_preset in {"character", "moss-character"}:
-        if not isinstance(primary_character_name, str) or not primary_character_name or len(primary_character_name.encode("utf-8")) > 512:
-            raise ValueError("short rewrite primary character name is invalid")
-    elif primary_character_name is not None:
-        raise ValueError("short rewrite primary character name is invalid")
-    if not isinstance(user_supplement, str) or "\x00" in user_supplement or len(user_supplement.encode("utf-8")) > 16_384:
-        raise ValueError("short rewrite user supplement is invalid")
-    if not isinstance(current_nl, str) or "\x00" in current_nl or len(current_nl.encode("utf-8")) > 16_384:
-        raise ValueError("short rewrite current NL is invalid")
-    if json_context is not None and (not isinstance(json_context, str) or len(json_context.encode("utf-8")) > maximum_context_bytes):
-        raise ValueError("short rewrite JSON context is invalid")
-    try:
-        json_value = json.loads(json_context, parse_constant=lambda _: (_ for _ in ()).throw(ValueError())) if json_context is not None else None
-        untrusted_context = json.dumps(
-            {"jsonContext": json_value, "currentNl": current_nl},
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError("short rewrite context is invalid") from exc
-    if len(untrusted_context.encode("utf-8")) > maximum_context_bytes:
-        raise ValueError("short rewrite JSON context is invalid")
-    if ocr_context is not None:
-        positions = {
-            "top-left", "top-center", "top-right", "middle-left", "middle-center", "middle-right",
-            "bottom-left", "bottom-center", "bottom-right",
-        }
-        raw_items = ocr_context.get("items") if isinstance(ocr_context, dict) and set(ocr_context) == {"items"} else None
-        if not isinstance(raw_items, list) or len(raw_items) > 1024:
-            raise ValueError("short rewrite OCR context is invalid")
-        for entry in raw_items:
-            if (
-                not isinstance(entry, list) or len(entry) != 2 or entry[0] not in positions
-                or not isinstance(entry[1], str) or not entry[1] or "\x00" in entry[1]
-                or len(entry[1].encode("utf-8")) > 16_384
-            ):
-                raise ValueError("short rewrite OCR context is invalid")
-    combined_context = json.dumps(
-        {"jsonContext": untrusted_context, "ocrContext": ocr_context},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    if len(combined_context) > maximum_context_bytes:
-        ocr_context = None
-        combined_context = json.dumps(
-            {"jsonContext": untrusted_context, "ocrContext": ocr_context},
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-        if len(combined_context) > maximum_context_bytes:
-            raise ValueError("short rewrite JSON context is invalid")
-    if known_artist is not None and (
-        not isinstance(known_artist, str)
-        or not known_artist.startswith("@")
-        or any(character in known_artist for character in "\r\n\x00")
-        or len(known_artist.encode("utf-8")) > 2_048
-    ):
-        raise ValueError("short rewrite known artist is invalid")
-    item = {
-        "schemaVersion": 1,
-        "sampleId": sample_id,
-        "leaseId": lease_id,
-        "relativeImagePath": relative_image_path,
-        "imagePath": image_path,
-        "captionPreset": caption_preset,
-        "lengthTier": "short",
-        "primaryCharacterName": primary_character_name,
-        "userSupplement": user_supplement,
-        "jsonContext": untrusted_context,
-        "ocrContext": ocr_context,
-    }
-    if known_artist is not None:
-        item["knownArtist"] = known_artist
-    return item
-
-
-def nl_http_attempt_budget(candidate_count: int) -> int:
-    """ROADMAP.md:833 default per-job hard budget: candidateCount + ceil(candidateCount * 5%)."""
-    if candidate_count < 0:
-        raise ValueError("NL candidate count must not be negative")
-    return candidate_count + math.ceil(candidate_count * 0.05)
-
-
-def nl_request_projection(candidate_count: int, policy: dict[str, object] | None = None, *, upload_bytes: int = 0) -> dict[str, int]:
-    """Preflight projection: minimum / worst-case request counts and estimated upload bytes."""
-    values = dict(DEFAULT_POLICY) | dict(policy or {})
-    main = int(values["mainAttempts"])
-    backup = int(values["backupAttempts"]) if values["backupEnabled"] is True else 0
-    return {
-        "candidateCount": candidate_count,
-        "minimumRequests": candidate_count,
-        "worstCaseRequests": candidate_count * (main + backup),
-        "maxHttpAttempts": max(1, nl_http_attempt_budget(candidate_count)),
-        "estimatedUploadBytes": upload_bytes,
-    }
-
-
-def pending_api_decisions(database: StateDatabase, job_id: str) -> int:
-    """F28: NL requests frozen at request_started await explicit confirmation (possible double billing)."""
-    return int(database.connection.execute(
-        "SELECT COUNT(*) FROM sample_state WHERE job_id=? AND current_module_id='nl' AND status='request_started'",
-        (job_id,),
-    ).fetchone()[0])
 
 
 class NlTransport(Protocol):
@@ -205,19 +57,6 @@ class NlRunnerError(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-@dataclass(frozen=True)
-class NlApiCredentials:
-    endpoint: str
-    model: str
-    apiKey: str
-    backupModel: str | None = None
-    protocol: str = "openai_chat_completions"
-    providerLabel: str = ""
-    jsonMode: str = "prompt_only"
-    revision: int = 1
-    requestPolicy: dict[str, object] | None = None
 
 
 class NlRunner:
@@ -242,6 +81,7 @@ class NlRunner:
         self.runtime_revision_applied = runtime_revision_applied
         self._hello_done = False
         self._nl_batch_size = 3
+        self._sample_count = 0
         self._pending_credentials: NlApiCredentials | None = None
         self._credentials_before_pending: NlApiCredentials | None = credentials
 
@@ -286,6 +126,7 @@ class NlRunner:
         ):
             raise self._fatal("nl_protocol_violation", "frozen module batch configuration is invalid")
         self._nl_batch_size = int(batches["nl"])
+        self._sample_count = int(job["sample_count"])
         raw_api_policy = config["nl"].get("apiPolicy") if isinstance(config.get("nl"), dict) else None
         if isinstance(raw_api_policy, dict) and "concurrency" in raw_api_policy:
             raise self._fatal("nl_protocol_violation", "NL concurrency is controlled by moduleBatchSize.nl")
@@ -370,9 +211,10 @@ class NlRunner:
         if self.credentials is None or self.runtime_revision_provider is None:
             return
         candidate = self.runtime_revision_provider()
-        if candidate is None or candidate.revision <= self.credentials.revision:
+        if candidate is None or not candidate.newer_than(self.credentials):
             return
-        self._credentials_before_pending = self.credentials
+        if self._pending_credentials is None:
+            self._credentials_before_pending = self.credentials
         self._pending_credentials = candidate
         self.credentials = candidate
         self._hello_done = False
@@ -386,42 +228,30 @@ class NlRunner:
         self._pending_credentials = None
 
     def _policy(self, nl: dict[str, object]) -> dict[str, object]:
-        value = self.credentials.requestPolicy if self.credentials and self.credentials.requestPolicy is not None else nl.get("apiPolicy", {})
-        if not isinstance(value, dict) or set(value) - set(DEFAULT_POLICY) or "concurrency" in value:
-            raise self._fatal("nl_protocol_violation", "NL API policy is invalid")
-        policy = {key: value.get(key, default) for key, default in DEFAULT_POLICY.items()}
-        policy["concurrency"] = self._nl_batch_size
-        if "maxHttpAttempts" not in value:
-            # F30: an unfrozen budget follows the dataset size instead of a flat constant.
-            policy["maxHttpAttempts"] = max(1, nl_http_attempt_budget(int(self.database.get_job(self.job_id)["sample_count"])))
-        if type(policy["concurrency"]) is not int or not 1 <= policy["concurrency"] <= 16:
-            raise self._fatal("nl_protocol_violation", "NL concurrency is invalid")
-        rpm = policy["maxRequestsPerMinute"]
-        if rpm != "unlimited" and (type(rpm) is not int or not 1 <= rpm <= 100_000):
-            raise self._fatal("nl_protocol_violation", "NL RPM is invalid")
-        for name, maximum in (("maxHttpAttempts", 10_000_000), ("mainAttempts", 3), ("backupAttempts", 2), ("connectTimeoutSeconds", 120), ("writeTimeoutSeconds", 120), ("readTimeoutSeconds", 600), ("poolTimeoutSeconds", 120), ("maxTokens", 16_384)):
-            if type(policy[name]) is not int or not 1 <= policy[name] <= maximum:
-                raise self._fatal("nl_protocol_violation", f"NL policy {name} is invalid")
-        if type(policy["backupEnabled"]) is not bool:
-            raise self._fatal("nl_protocol_violation", "NL backup policy is invalid")
-        for name, expected in (("maxImagePixels", 8_000_000), ("maxImageSide", 4096), ("jpegQuality", 95), ("maxEncodedImageBytes", 12_582_912), ("maxJsonContextBytes", 262_144), ("maxResponseBodyBytes", 1_048_576), ("maxNlBytes", 16_384)):
-            if policy[name] != expected:
-                raise self._fatal("nl_protocol_violation", f"NL policy {name} is frozen")
-        for name in ("temperature", "topP"):
-            if isinstance(policy[name], bool) or not isinstance(policy[name], (int, float)) or not 0 <= float(policy[name]) <= 2:
-                raise self._fatal("nl_protocol_violation", f"NL policy {name} is invalid")
-        return policy
+        try:
+            return request_policy(
+                nl.get("apiPolicy", {}), batch_size=self._nl_batch_size, sample_count=self._sample_count,
+                overrides=self.credentials.requestPolicy if self.credentials else None,
+            )
+        except ValueError as exc:
+            raise self._fatal("nl_protocol_violation", str(exc)) from exc
 
-    def _pause(self, code: str) -> None:
-        self.database.increment_module_diagnostic(self.job_id, "nl", code, severity="warning", amount=1)
-        self.database.set_module_summary(self.job_id, "nl", status="paused")
-        self.database.set_job_status(self.job_id, "paused", current_module_id="nl", resume_status="running")
+    def _pause(self, code: str) -> str:
+        # A budget / breaker decision cannot overwrite a stop received during the HTTP exchange.
+        with self.database.transaction(immediate=True):
+            if stopped := queue_stop_status(self.database, self.job_id):
+                return stopped
+            self.database.increment_module_diagnostic(self.job_id, "nl", code, severity="warning", amount=1)
+            self.database.set_module_summary(self.job_id, "nl", status="paused")
+            self.database.set_job_status(self.job_id, "paused", current_module_id="nl", resume_status="running")
+            return "paused"
 
     def _issue(self, lease: WorkLease, row: object, code: str, message: str, *, severity: str = "error", blocking: bool = True, retriable: bool = False, repair_start: str | None = None, allowed_statuses: tuple[str, ...] = ("leased",)) -> None:
         self.scheduler.fail_with_issue(lease, SampleIssue(
             issueId=hashlib.sha256(f"{self.job_id}\0{lease.sampleId}\0nl\0{code}".encode("utf-8")).hexdigest(), jobId=self.job_id,
             sampleId=lease.sampleId, relativeImagePath=str(row["relative_image_path"]), moduleId="nl", code=code,
-            severity=severity, blocking=blocking, retriable=retriable, message=message[:1024], attempt=lease.attempt,
+            severity=severity, blocking=blocking, retriable=retriable, message=message.encode("utf-8", "replace")[:1024].decode("utf-8", "ignore"),
+            attempt=lease.attempt,
             repairStartModule=repair_start,  # type: ignore[arg-type]
         ), allowed_statuses=allowed_statuses)
 
@@ -435,7 +265,10 @@ class NlRunner:
 
     def _baseline_json(self, row: object) -> tuple[bytes | None, str | None]:
         """NL-09 / ROADMAP.md:768: verify the manifest fingerprint before reading the baseline JSON."""
-        raw = self.view.baseline.read(str(row["annotation_key"]), ".json")
+        try:
+            raw = self.view.baseline.read(str(row["annotation_key"]), ".json")
+        except ClassifyJsonError:
+            return None, "baseline JSON exceeds the verification limit"
         expected = row["original_json_sha256"]
         if row["original_json_state"] == "nonblank" and isinstance(expected, str) and len(expected) == 64:
             if raw is None or hashlib.sha256(raw).hexdigest() != expected:
@@ -468,7 +301,7 @@ class NlRunner:
             return None
         try:
             raw = OcrWorkingSidecarView(self.view.baseline.dataset_root, self.view.overlay).read_bytes(relative_image_path)
-        except (OSError, OverlayError):
+        except (OSError, OverlayError, OcrSidecarError):
             self.database.increment_module_diagnostic(self.job_id, "nl", "nl_ocr_sidecar_invalid", severity="warning", amount=1)
             return None
         if raw is None:
@@ -487,6 +320,27 @@ class NlRunner:
         except OcrSidecarError:
             self.database.increment_module_diagnostic(self.job_id, "nl", "nl_ocr_sidecar_invalid", severity="warning", amount=1)
             return None
+
+    def _check_image(
+        self, dataset_root: Path, lease: WorkLease, row: object, *, after_request: bool = False,
+        check_readable: bool = False,
+    ) -> bool:
+        try:
+            checked_manifest_image(dataset_root, row, check_readable=check_readable)
+            return True
+        except PathSafetyError as exc:
+            raise self._fatal("nl_protocol_violation", "leased image path escapes dataset root") from exc
+        except (ImageIdentityError, OSError) as exc:
+            changed = isinstance(exc, ImageIdentityError)
+            message = "The source image changed" if changed else "The source image is missing or unreadable"
+            if not after_request:
+                self._not_requested(lease, "image_changed" if changed else "image_missing")
+            self._issue(
+                lease, row, "nl_source_fingerprint_mismatch" if changed else "nl_image_missing",
+                message + (". The API result was discarded." if after_request else ". No API request was sent."),
+                allowed_statuses=("request_started",) if after_request else ("leased",),
+            )
+            return False
 
     def _worker_item(
         self,
@@ -574,6 +428,130 @@ class NlRunner:
                 item["knownArtist"] = handle
         return item
 
+    def _submit_batch(
+        self, request_items: list[tuple[WorkLease, object, dict[str, object]]],
+        active: list[WorkLease], *, config_hash: str, response_protocol: str,
+        policy: dict[str, object], moss_mode: bool, dataset_root: Path,
+    ) -> str | None:
+        """Debit only this frame. Later frames stay unsubmitted on pause or transport loss."""
+        # Worker start and earlier frames can take minutes. Recheck before debiting this frame.
+        checked = []
+        for entry in request_items:
+            lease, row, _ = entry
+            if self._check_image(dataset_root, lease, row):
+                checked.append(entry)
+            else:
+                active.remove(lease)
+        if not checked:
+            return None
+        request_items = checked
+        payload_items = [payload for _, _, payload in request_items]
+        expected = {(lease.sampleId, str(lease.leaseId)): str(row["relative_image_path"])
+                    for lease, row, _ in request_items}
+        used = self.database.module_diagnostic_count(self.job_id, "nl", "nl_http_attempts")
+        maximum = int(policy["maxHttpAttempts"]) + int(self.database.get_job(self.job_id)["api_budget_extra"])
+        if used >= maximum:
+            return self._pause("nl_http_budget_paused")
+        for lease, _, _ in request_items:
+            if moss_mode:
+                self._not_requested(lease, "moss_output")
+            self.database.mark_nl_request_started(self.job_id, lease.sampleId, lease_id=str(lease.leaseId))
+        allowance = min(maximum - used, len(request_items) * (int(policy["mainAttempts"]) + (int(policy["backupAttempts"]) if policy["backupEnabled"] else 0)))
+        outcomes = parse_outcomes(
+            self._exchange("process_batch", {
+                "schemaVersion": 1,
+                "payloadType": "nl_process_request",
+                "items": payload_items,
+                "httpAttemptAllowance": allowance,
+            }, config_hash),
+            expected,
+            response_protocol=response_protocol,
+        )
+        # Result arrival order must not change either rolling window or consecutive failure history.
+        by_lease = {(outcome.sampleId, outcome.leaseId): outcome for outcome in outcomes}
+        pause_code: str | None = None
+        for lease, row, _ in request_items:
+            outcome = by_lease[(lease.sampleId, str(lease.leaseId))]
+            if outcome.httpAttempts:
+                self.database.increment_module_diagnostic(self.job_id, "nl", "nl_http_attempts", severity="info", amount=outcome.httpAttempts)
+            if outcome.code in {"nl_budget_exhausted", "nl_cancelled"} and outcome.httpAttempts == 0:
+                self.database.return_unsubmitted_nl_request(self.job_id, lease.sampleId, lease_id=outcome.leaseId)
+                if outcome.code == "nl_budget_exhausted":
+                    pause_code = "nl_http_budget_paused"
+                active.remove(lease)
+                continue
+            if outcome.code is not None:
+                code = outcome.code or "nl_processing_failed"
+                nonblocking_terminal = code in NONBLOCKING_TERMINAL_NL_CODES
+                self._issue(
+                    lease,
+                    row,
+                    code,
+                    outcome.message or "NL worker could not produce a caption",
+                    blocking=not nonblocking_terminal,
+                    retriable=outcome.retriable,
+                    repair_start="nl",
+                    allowed_statuses=("request_started",),
+                )
+                processed, failed = self.database.record_nl_outcome(self.job_id, succeeded=False)
+                format_failed = code == "nl_response_format_invalid"
+                format_processed, format_failures = self.database.record_nl_format_outcome(
+                    self.job_id, format_failed=format_failed,
+                )
+                if format_failed:
+                    self.database.increment_module_diagnostic(
+                        self.job_id, "nl", "nl_format_failures", severity="warning", amount=1,
+                    )
+                    self.database.increment_module_diagnostic(
+                        self.job_id, "nl", "nl_format_consecutive_failures", severity="warning", amount=1,
+                    )
+                else:
+                    self.database.set_module_diagnostic_count(
+                        self.job_id, "nl", "nl_format_consecutive_failures", severity="warning", count=0,
+                    )
+                if outcome.code == "nl_auth_failed":
+                    pause_code = "nl_auth_paused"
+                elif code == "nl_response_format_invalid" and (
+                    self.database.module_diagnostic_count(self.job_id, "nl", "nl_format_consecutive_failures") >= 10
+                    or (format_processed >= 20 and format_failures * 2 >= format_processed)
+                ):
+                    pause_code = "nl_format_circuit_breaker_paused"
+                elif failed >= 10 and self.database.module_diagnostic_count(self.job_id, "nl", "nl_consecutive_failures") >= 9:
+                    pause_code = "nl_circuit_breaker_paused"
+                elif processed >= 20 and failed * 2 >= processed:
+                    pause_code = "nl_circuit_breaker_paused"
+                self.database.increment_module_diagnostic(self.job_id, "nl", "nl_consecutive_failures", severity="warning", amount=1)
+            elif self._check_image(dataset_root, lease, row, after_request=True):
+                if outcome.mossJson is not None:
+                    self.writer.write_moss_value(
+                        sample_id=lease.sampleId,
+                        lease_id=outcome.leaseId,
+                        relative_image_path=outcome.relativeImagePath,
+                        moss=outcome.mossJson,
+                        allowed_statuses=("request_started",),
+                    )
+                elif outcome.nl is not None:
+                    self.database.stage_nl_response(
+                        self.job_id,
+                        lease.sampleId,
+                        lease_id=outcome.leaseId,
+                        nl=outcome.nl,
+                        sha256=hashlib.sha256(outcome.nl.encode("utf-8")).hexdigest(),
+                        observation=outcome.observation.to_dict() if outcome.observation is not None else None,
+                    )
+                    self.writer.commit_staged(self.job_id, lease.sampleId, outcome.leaseId)
+                else:
+                    raise self._fatal("nl_protocol_violation", "NL worker returned an empty success outcome")
+                self.scheduler.complete(lease)
+                self.database.record_nl_outcome(self.job_id, succeeded=True)
+                self.database.set_module_diagnostic_count(self.job_id, "nl", "nl_consecutive_failures", severity="warning", count=0)
+            active.remove(lease)
+        if self.database.module_diagnostic_count(self.job_id, "nl", "nl_http_attempts") >= maximum:
+            pause_code = pause_code or "nl_http_budget_paused"
+        if pause_code is not None:
+            return self._pause(pause_code)
+        return None
+
     def run(self) -> str:
         config_hash, nl, dataset_root, config_schema_version, ocr, input_txt_mode = self._config()
         prompt_version = str(nl["promptVersion"])
@@ -582,7 +560,7 @@ class NlRunner:
         if nl.get("enabled") is not True:
             raise self._fatal("nl_protocol_violation", "NL runner cannot execute a disabled module")
         reuse = nl.get("reuseOriginalNl") is True and not moss_mode
-        input_txt_nl = input_txt_mode == "nl" and not moss_mode
+        input_txt_nl = local_nl_from_txt(config_schema_version, input_txt_mode, prompt_version)
         api_enabled = nl.get("apiEnabled") is True and not input_txt_nl
         use_image, use_json = nl.get("useImage") is True, nl.get("useFullJson") is True
         if moss_mode and (not api_enabled or not use_image):
@@ -594,7 +572,7 @@ class NlRunner:
         try:
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return str(job["status"])
                 if job["status"] != "running" or job["current_module_id"] != "nl":
                     raise self._fatal("nl_protocol_violation", "NL module is not active")
@@ -603,6 +581,8 @@ class NlRunner:
                     policy = self._policy(nl)
                 active = self.scheduler.claim_batch(self.job_id, "nl", self.worker_instance_id, config_hash)
                 if not active:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return stopped
                     if self.database.count_module_unsettled(self.job_id, "nl"):
                         raise self._fatal("nl_protocol_violation", "NL has unsettled but unclaimable work")
                     summary = self.database.module_summary(self.job_id, "nl")
@@ -610,6 +590,9 @@ class NlRunner:
                 request_items: list[tuple[WorkLease, object, dict[str, object]]] = []
                 for lease in active[:]:
                     row = self.database.get_leased_sample(self.job_id, "nl", lease.sampleId, lease_id=str(lease.leaseId), worker_instance_id=self.worker_instance_id)
+                    if not self._check_image(dataset_root, lease, row, check_readable=api_enabled):
+                        active.remove(lease)
+                        continue
                     if moss_mode and not use_json:
                         projection: dict[str, object] = {}
                     else:
@@ -698,31 +681,11 @@ class NlRunner:
                             lease,
                             "reused_original_nl" if reuse and original is not None else "reused_history_nl" if reuse and target else "api_disabled",
                         )
-                        if target != projection["nl"]:
+                        if target != working_nl:
                             self.writer.write_value(sample_id=lease.sampleId, lease_id=str(lease.leaseId), annotation_key=str(row["annotation_key"]), projection=projection, nl=target, history_source=history_source)
                         self.scheduler.complete(lease)
                         active.remove(lease)
                         continue
-                    if api_enabled and use_image:
-                        image_path = dataset_root / str(row["relative_image_path"])
-                        try:
-                            safe_image_path = ensure_within(dataset_root, image_path)
-                            with safe_image_path.open("rb") as image_file:
-                                if not image_file.read(1):
-                                    raise OSError("image is empty")
-                        except PathSafetyError as exc:
-                            raise self._fatal("nl_protocol_violation", "leased image path escapes dataset root") from exc
-                        except OSError:
-                            self._not_requested(lease, "image_missing")
-                            self._issue(
-                                lease,
-                                row,
-                                "nl_image_missing",
-                                "local image is missing or unreadable; no API request was sent",
-                                retriable=False,
-                            )
-                            active.remove(lease)
-                            continue
                     request_items.append((lease, row, projection))
                 if not request_items:
                     continue
@@ -742,6 +705,7 @@ class NlRunner:
                         if previous is None:
                             raise
                         self.credentials = previous
+                        policy = self._policy(nl)
                         self._credentials_before_pending = previous
                         self._hello_done = False
                         self.database.increment_module_diagnostic(
@@ -755,137 +719,41 @@ class NlRunner:
                         )
                     else:
                         self._confirm_runtime_revision()
-                payload_items: list[dict[str, object]] = []
-                expected: dict[tuple[int, str], str] = {}
-                for lease, row, projection in request_items:
-                    payload_items.append(
-                        self._worker_item(
-                            lease,
-                            row,
-                            projection,
-                            use_image=use_image,
-                            use_json=use_json,
-                            dataset_root=dataset_root,
-                            config_schema_version=config_schema_version,
-                            ocr=ocr,
-                            nl=nl,
-                        )
-                    )
-                    expected[(lease.sampleId, str(lease.leaseId))] = str(row["relative_image_path"])
                 assert policy is not None
-                used = self.database.module_diagnostic_count(self.job_id, "nl", "nl_http_attempts")
-                maximum = int(policy["maxHttpAttempts"]) + int(self.database.get_job(self.job_id)["api_budget_extra"])
-                if used >= maximum:
-                    for lease, _, _ in request_items:
-                        self.scheduler.release_unstarted(lease)
-                    self._pause("nl_http_budget_paused")
-                    return "paused"
-                for lease, _, _ in request_items:
-                    if moss_mode:
-                        self._not_requested(lease, "moss_output")
-                    self.database.mark_nl_request_started(self.job_id, lease.sampleId, lease_id=str(lease.leaseId))
-                allowance = min(maximum - used, len(request_items) * (int(policy["mainAttempts"]) + (int(policy["backupAttempts"]) if policy["backupEnabled"] else 0)))
-                outcomes = parse_outcomes(
-                    self._exchange("process_batch", {
-                        "schemaVersion": 1,
-                        "payloadType": "nl_process_request",
-                        "items": payload_items,
-                        "httpAttemptAllowance": allowance,
-                    }, config_hash),
-                    expected,
-                    response_protocol=response_protocol,
-                )
-                by_lease = {(lease.sampleId, str(lease.leaseId)): (lease, row) for lease, row, _ in request_items}
-                pause_code: str | None = None
-                for outcome in outcomes:
-                    lease, row = by_lease[(outcome.sampleId, outcome.leaseId)]
-                    if outcome.httpAttempts:
-                        self.database.increment_module_diagnostic(self.job_id, "nl", "nl_http_attempts", severity="info", amount=outcome.httpAttempts)
-                    if outcome.code in {"nl_budget_exhausted", "nl_cancelled"} and outcome.httpAttempts == 0:
-                        self.database.return_unsubmitted_nl_request(self.job_id, lease.sampleId, lease_id=outcome.leaseId)
-                        if outcome.code == "nl_budget_exhausted":
-                            pause_code = "nl_http_budget_paused"
+                prepared = []
+                for lease, row, projection in request_items:
+                    try:
+                        item = self._worker_item(
+                            lease, row, projection, use_image=use_image, use_json=use_json,
+                            dataset_root=dataset_root, config_schema_version=config_schema_version,
+                            ocr=ocr, nl=nl,
+                        )
+                    except NlRunnerError as exc:
+                        if exc.code != "nl_context_too_large":
+                            raise
+                        self._not_requested(lease, "working_json_invalid")
+                        self._issue(lease, row, exc.code, str(exc), repair_start="classify")
                         active.remove(lease)
                         continue
-                    if outcome.code is not None:
-                        code = outcome.code or "nl_processing_failed"
-                        nonblocking_terminal = code in NONBLOCKING_TERMINAL_NL_CODES
-                        self._issue(
-                            lease,
-                            row,
-                            code,
-                            outcome.message or "NL worker could not produce a caption",
-                            blocking=not nonblocking_terminal,
-                            retriable=outcome.retriable,
-                            repair_start="nl",
-                            allowed_statuses=("request_started",),
+                    prepared.append((encoded_item_bytes(item), (lease, row, item)))
+                for batch in sized_batches(prepared):
+                    status = self.database.get_job(self.job_id)["status"]
+                    if status not in QUEUE_STOP_STATUSES:
+                        status = self._submit_batch(
+                            batch, active, config_hash=config_hash, response_protocol=response_protocol,
+                            policy=policy, moss_mode=moss_mode, dataset_root=dataset_root,
                         )
-                        processed, failed = self.database.record_nl_outcome(self.job_id, succeeded=False)
-                        format_failed = code == "nl_response_format_invalid"
-                        format_processed, format_failures = self.database.record_nl_format_outcome(
-                            self.job_id, format_failed=format_failed,
-                        )
-                        if format_failed:
-                            self.database.increment_module_diagnostic(
-                                self.job_id, "nl", "nl_format_failures", severity="warning", amount=1,
-                            )
-                            self.database.increment_module_diagnostic(
-                                self.job_id, "nl", "nl_format_consecutive_failures", severity="warning", amount=1,
-                            )
-                        else:
-                            self.database.set_module_diagnostic_count(
-                                self.job_id, "nl", "nl_format_consecutive_failures", severity="warning", count=0,
-                            )
-                        if outcome.code == "nl_auth_failed":
-                            pause_code = "nl_auth_paused"
-                        elif code == "nl_response_format_invalid" and (
-                            self.database.module_diagnostic_count(self.job_id, "nl", "nl_format_consecutive_failures") >= 10
-                            or (format_processed >= 20 and format_failures * 2 >= format_processed)
-                        ):
-                            pause_code = "nl_format_circuit_breaker_paused"
-                        elif failed >= 10 and self.database.module_diagnostic_count(self.job_id, "nl", "nl_consecutive_failures") >= 9:
-                            pause_code = "nl_circuit_breaker_paused"
-                        elif processed >= 20 and failed * 2 >= processed:
-                            pause_code = "nl_circuit_breaker_paused"
-                        self.database.increment_module_diagnostic(self.job_id, "nl", "nl_consecutive_failures", severity="warning", amount=1)
-                    else:
-                        if outcome.mossJson is not None:
-                            self.writer.write_moss_value(
-                                sample_id=lease.sampleId,
-                                lease_id=outcome.leaseId,
-                                relative_image_path=outcome.relativeImagePath,
-                                moss=outcome.mossJson,
-                                allowed_statuses=("request_started",),
-                            )
-                        elif outcome.nl is not None:
-                            self.database.stage_nl_response(
-                                self.job_id,
-                                lease.sampleId,
-                                lease_id=outcome.leaseId,
-                                nl=outcome.nl,
-                                sha256=hashlib.sha256(outcome.nl.encode("utf-8")).hexdigest(),
-                                observation=outcome.observation.to_dict() if outcome.observation is not None else None,
-                            )
-                            self.writer.commit_staged(self.job_id, lease.sampleId, outcome.leaseId)
-                        else:
-                            raise self._fatal("nl_protocol_violation", "NL worker returned an empty success outcome")
-                        self.scheduler.complete(lease)
-                        self.database.record_nl_outcome(self.job_id, succeeded=True)
-                        self.database.set_module_diagnostic_count(self.job_id, "nl", "nl_consecutive_failures", severity="warning", count=0)
-                    active.remove(lease)
-                if self.database.module_diagnostic_count(self.job_id, "nl", "nl_http_attempts") >= maximum:
-                    pause_code = pause_code or "nl_http_budget_paused"
-                if pause_code is not None:
-                    self._pause(pause_code)
-                    return "paused"
+                    if status is not None:
+                        for remaining in active:
+                            self.scheduler.release_unstarted(remaining)
+                        return str(status)
         except StdioJsonlTransportError:
             for lease in active:
                 state = self.database.get_sample_state(self.job_id, lease.sampleId)
                 if state["status"] == "leased":
                     self.scheduler.release_unstarted(lease)
             if pending_api_decisions(self.database, self.job_id):
-                self._pause("nl_api_outcome_unknown")
-                return "paused"
+                return self._pause("nl_api_outcome_unknown")
             raise
         except (NlRunnerError, NlProtocolError, SchedulerError, ProtocolError) as exc:
             for lease in active:

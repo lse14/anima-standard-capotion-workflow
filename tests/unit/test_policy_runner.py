@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -85,12 +86,16 @@ class PolicyRunnerTests(unittest.TestCase):
         mutate_count: bool = False,
         quality_device: str | None = None,
         full_copy: bool = False,
+        count: int = 1,
     ) -> tuple[StateDatabase, JobPreparationService, str, OverlayLayout, PolicyRunner]:
         dataset = root / "10_RootArtist"
         artist = dataset / "1_Artist"
         artist.mkdir(parents=True)
         Image.new("RGB", (3, 3), "white").save(artist / "image.png")
         (artist / "image.json").write_bytes(serialize_annotation_json(_business()))
+        for i in range(1, count):
+            (artist / f"image{i}.png").write_bytes((artist / "image.png").read_bytes())
+            (artist / f"image{i}.json").write_bytes((artist / "image.json").read_bytes())
         config = JobConfig(
             profile="e621",
             workMode="full_copy" if full_copy else "in_place",
@@ -102,6 +107,7 @@ class PolicyRunnerTests(unittest.TestCase):
         config.caption["enabled"] = config.classify["enabled"] = config.replace["enabled"] = config.nl["enabled"] = False
         config.countReview["enabled"] = False  # type: ignore[index]
         config.dropout["enabled"] = True
+        config.moduleBatchSize["dropout"] = count
         config.tokenBudget["enabled"] = False  # type: ignore[index]
         config.dropout["quality"]["enabled"] = quality_device is not None
         # This fixture exercises Policy against an existing JSON annotation;
@@ -130,6 +136,125 @@ class PolicyRunnerTests(unittest.TestCase):
             resource_manifest_relative_path=r"resource-library\dropout-models\dropout-default\resource.json" if quality_device is not None else None,
             resource_fingerprint="a" * 64 if quality_device is not None else None)
         return database, preparation, job_id, layout, runner
+
+    def test_bad_subsequent_policy_result_cannot_publish_or_settle_an_earlier_one(self):
+        for case in ("duplicate", "digest", "unsafe_path", "boolean_id", "expired"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                db, service, job, layout, runner = self._prepared_runner(Path(temporary), count=2)
+                try:
+                    exchange = runner.transport.exchange
+                    def corrupt(request):
+                        result = exchange(request)
+                        if request.method == "process_batch":
+                            outcomes = result.payload["outcomes"]
+                            if case == "duplicate":
+                                outcomes[1] = outcomes[0]
+                            elif case == "digest":
+                                outcomes[1]["sha256"] = "0" * 64
+                            elif case == "unsafe_path":
+                                outcomes[1]["preparedRelativePath"] = "../foreign.json"
+                            elif case == "boolean_id":
+                                outcomes[0]["sampleId"] = True
+                            else:
+                                db.return_lease_to_pending(job, 2, lease_id=outcomes[1]["leaseId"])
+                        return result
+                    runner.transport.exchange = corrupt
+                    with self.assertRaises(PolicyRunnerError):
+                        runner.run()
+                    self.assertEqual([], list((layout.root / "annotations").rglob("*.json")))
+                    self.assertEqual(0, db.module_summary(job, "dropout")["completed"])
+                    self.assertEqual(0, db.count_in_flight(job))
+                finally:
+                    db.close()
+                    service.close()
+
+    def test_policy_groups_commits_and_binds_dropped_nl_before_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, layout, runner = self._prepared_runner(Path(temporary), count=12)
+            try:
+                statements = []
+                db.connection.set_trace_callback(statements.append)
+                empty = {**_business(), "nl": ""}
+                with patch(f"{__name__}._business", return_value=empty):
+                    self.assertEqual("completed", runner.run())
+                db.connection.set_trace_callback(None)
+                self.assertEqual(12, db.module_diagnostic_count(job, "dropout", "policy_quality_empty"))
+                history = list(db.connection.execute(
+                    "SELECT * FROM nl_history WHERE source='dropout' AND job_id=?", (job,)
+                ))
+                self.assertEqual(12, len(history))
+                for row in history:
+                    self.assertEqual("A person smiles.", row["text"])
+                    image = Path(row["dataset_root"]) / row["relative_image_path"]
+                    self.assertEqual(sha256_file(image), row["image_sha256"])
+                    self.assertEqual("", json.loads(layout.annotation_path(row["annotation_key"], ".json").read_bytes())["nl"])
+                self.assertLess(sum(s == "COMMIT" for s in statements), 12)
+            finally:
+                db.close()
+                service.close()
+
+    def test_policy_publication_failure_retains_the_whole_prepared_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, layout, runner = self._prepared_runner(Path(temporary), count=8)
+            try:
+                original = OverlayLayout.commit_prepared
+
+                def inject(instance, relative, digest, key, suffix):
+                    self.assertFalse(db.connection.in_transaction)
+                    if key.endswith("image4"):
+                        raise OSError("injected rename error")
+                    return original(instance, relative, digest, key, suffix)
+
+                with patch.object(OverlayLayout, "commit_prepared", inject), self.assertRaises(OSError):
+                    runner.run()
+                self.assertEqual("interrupted", db.get_job(job)["status"])
+                self.assertEqual(0, db.module_summary(job, "dropout")["completed"])
+                self.assertEqual(["prepared"] * 8, [db.get_sample_state(job, i)["status"] for i in range(1, 9)])
+                self.assertEqual(0, db.module_diagnostic_count(job, "dropout", "policy_quality_empty"))
+                from anima_core.pipeline import PipelineService
+                task = db.get_job(job)
+                report = runner.scheduler.recover(
+                    job, confirmed=True, expected_config_hash=task["config_hash"],
+                    manifest_schema_version=task["manifest_schema_version"], protocol_version="1.0",
+                    verify_source_fingerprints=lambda: True,
+                    commit_prepared=lambda *args: PipelineService._recover_policy_prepared(db, layout, *args),
+                )
+                self.assertEqual((8, 0), (report.committedPrepared, report.repeatedPrepared))
+                self.assertEqual(8, db.module_summary(job, "dropout")["completed"])
+                self.assertEqual(8, db.module_diagnostic_count(job, "dropout", "policy_quality_empty"))
+            finally:
+                db.close()
+                service.close()
+
+    def test_policy_bounds_file_reads_and_coalesces_progress_but_keeps_terminal_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, layout, runner = self._prepared_runner(Path(temporary), count=4)
+            try:
+                with patch("time.monotonic", return_value=1.0), patch.object(
+                    Path, "read_bytes", side_effect=AssertionError("unbounded read")
+                ):
+                    self.assertEqual("completed", runner.run())
+                self.assertEqual([0, 4, 4], [event["completed"] for event in db.event_page(job, 0)])
+            finally:
+                db.close()
+                service.close()
+
+    def test_policy_splits_requests_with_long_utf8_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, _, runner = self._prepared_runner(Path(temporary), count=16)
+            try:
+                work_item = runner._work_item
+                def long_path(lease, row):
+                    item = work_item(lease, row)
+                    item["annotationKey"] = ("长" * 180 + "\\") * 135 + item["annotationKey"]
+                    return item
+                runner._work_item = long_path
+                self.assertEqual("completed", runner.run())
+                self.assertGreater(runner.transport.calls, 2)
+                self.assertEqual(16, db.module_summary(job, "dropout")["completed"])
+            finally:
+                db.close()
+                service.close()
 
     def test_policy_commits_only_valid_prepared_overlay_and_preserves_protected_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

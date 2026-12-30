@@ -43,8 +43,8 @@ class LifecycleAndRetentionTests(unittest.TestCase):
             root = Path(temporary)
             dataset = root / "dataset"
             dataset.mkdir()
-            lock_path = root / "job-done.lock"
-            lock_path.write_text("stale lock", encoding="utf-8")
+            lock_path = root / (".anima-dataset-" + "a" * 24 + ".lock")
+            lock_path.write_text(json.dumps({"schemaVersion": 1, "jobId": "job-done", "datasetRoot": str(dataset)}), encoding="utf-8")
             database_path = root / "state.db"
             database = StateDatabase.open(database_path)
             try:
@@ -74,13 +74,42 @@ class LifecycleAndRetentionTests(unittest.TestCase):
                 database.close()
             self.assertTrue(lock_path.is_file())
 
+    def test_completed_claim_cannot_remove_a_business_file_or_another_datasets_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = root / "dataset"
+            dataset.mkdir()
+            unrelated = root / "unrelated"
+            unrelated.mkdir()
+            database_path = root / "state.db"
+            for index, path in enumerate((dataset / "image.json", unrelated / "job.lock",
+                                          root / (".anima-dataset-" + "a"*24 + ".lock"))):
+                job_id = f"job-wrong-path-{index}"
+                payload = json.dumps({"jobId": "other", "datasetRoot": str(unrelated)}).encode()
+                path.write_bytes(payload)
+                db = StateDatabase.open(database_path)
+                try:
+                    db.insert_job(_job(job_id, dataset, status="succeeded"))
+                    db.connection.execute(
+                        "INSERT INTO dataset_claims VALUES (?,?,?,?,?)",
+                        (str(dataset), windows_key(dataset), job_id, str(path), "now"),
+                    )
+                    with self.subTest(path=path):
+                        with self.assertRaises(DatasetLockError):
+                            release_completed_dataset_lock({}, database_path, job_id)
+                        self.assertEqual(payload, path.read_bytes())
+                        self.assertEqual(1, db.connection.execute("SELECT COUNT(*) FROM dataset_claims").fetchone()[0])
+                finally:
+                    db.release_dataset_claim(job_id)
+                    db.close()
+
     def test_partial_success_releases_completed_dataset_claim(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             dataset = root / "dataset"
             dataset.mkdir()
-            lock_path = root / "partial.lock"
-            lock_path.write_text("stale lock", encoding="ascii")
+            lock_path = root / (".anima-dataset-" + "b" * 24 + ".lock")
+            lock_path.write_text(json.dumps({"schemaVersion": 1, "jobId": "job-partial", "datasetRoot": str(dataset)}), encoding="ascii")
             database_path = root / "state.db"
             database = StateDatabase.open(database_path)
             try:
@@ -94,6 +123,7 @@ class LifecycleAndRetentionTests(unittest.TestCase):
                 database.close()
 
             self.assertTrue(release_completed_dataset_lock({}, database_path, "job-partial"))
+            self.assertFalse(lock_path.exists())
             database = StateDatabase.open(database_path)
             try:
                 self.assertEqual(

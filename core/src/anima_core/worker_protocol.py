@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Iterator, Literal, Mapping
+from typing import Any, BinaryIO, Iterable, Iterator, Literal, Mapping, TypeVar
 
 from . import PROTOCOL_VERSION
 
 
 MAX_FRAME_BYTES = 1_048_576
+MAX_BATCH_BYTES = 900_000  # Leave space for the envelope and per-item result metadata.
+_T = TypeVar("_T")
 KINDS = frozenset({"request", "response", "event"})
 METHODS = frozenset({"hello", "process_batch", "cancel", "shutdown", "heartbeat", "result", "error"})
 OWNERS = frozenset({"caption", "classify", "replace", "ocr", "nl", "policy", "export", "token-budget"})
@@ -17,6 +20,28 @@ IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 class ProtocolError(ValueError):
     pass
+
+
+def encoded_item_bytes(item: object) -> int:
+    """Measure UTF-8 after JSON escaping, including a comma between items."""
+    return 1 + len(json.dumps(item, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+
+def sized_batches(items: Iterable[tuple[int, _T]], limit: int = MAX_BATCH_BYTES) -> Iterator[list[_T]]:
+    """Keep one byte-bounded group and at most one lookahead item in memory.
+
+    A single larger item is returned alone so its owner can settle it individually.
+    """
+    current: list[_T] = []
+    size = 0
+    for encoded, item in items:
+        if current and size + encoded > limit:
+            yield current
+            current, size = [], 0
+        current.append(item)
+        size += encoded
+    if current:
+        yield current
 
 
 @dataclass(frozen=True)
@@ -45,13 +70,13 @@ class ProtocolEnvelopeV1:
         payload = value.get("payload", {})
         if protocol_version != PROTOCOL_VERSION:
             raise ProtocolError("protocolVersion mismatch")
-        if kind not in KINDS or not isinstance(kind, str):
+        if not isinstance(kind, str) or kind not in KINDS:
             raise ProtocolError("unknown protocol kind")
         if not isinstance(message_id, str) or not IDENTIFIER.fullmatch(message_id):
             raise ProtocolError("messageId is invalid")
         if not isinstance(frame_runtime_id, str) or not IDENTIFIER.fullmatch(frame_runtime_id):
             raise ProtocolError("runtimeId is invalid")
-        if frame_owner not in OWNERS:
+        if not isinstance(frame_owner, str) or frame_owner not in OWNERS:
             raise ProtocolError("owner is invalid")
         if not isinstance(method, str) or method not in METHODS:
             raise ProtocolError("unknown protocol method")
@@ -101,6 +126,20 @@ def encode_frame(envelope: ProtocolEnvelopeV1) -> bytes:
     return data + b"\n"
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ProtocolError("protocol frame contains a duplicate key")
+    return result
+
+
+def _finite_number(text: str) -> float:
+    result = float(text)
+    if not math.isfinite(result):
+        raise ProtocolError("protocol frame contains a non-finite number")
+    return result
+
+
 def decode_frame(data: bytes, *, runtime_id: str | None = None, owner: str | None = None) -> ProtocolEnvelopeV1:
     if not data:
         raise ProtocolError("protocol frame is empty")
@@ -111,8 +150,13 @@ def decode_frame(data: bytes, *, runtime_id: str | None = None, owner: str | Non
     if b"\n" in data or b"\r" in data:
         raise ProtocolError("protocol frame contains an embedded line break")
     try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = data.decode("utf-8")
+        value = json.loads(
+            text, object_pairs_hook=_unique_object, parse_float=_finite_number, parse_constant=_finite_number,
+        )
+        if "\\ud" in text or "\\uD" in text:
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError) as exc:
         raise ProtocolError("protocol frame is not UTF-8 JSON") from exc
     return ProtocolEnvelopeV1.from_dict(value, runtime_id=runtime_id, owner=owner)
 

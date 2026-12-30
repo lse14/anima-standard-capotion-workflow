@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = ROOT / "tests" / "run_embedded_suite.py"
-WORKER_TEST_COUNT = 10
+WORKER_TEST_COUNT = 11
 
 
 def _load_runner():
@@ -58,6 +58,7 @@ class EmbeddedSuiteCommandTests(unittest.TestCase):
             [command.owner for command in self.runner.commands_for_level("fast", ocr_mode="gpu") if command.owner.startswith("ocr")],
         )
         self.assertEqual(("test_token_budget_worker.py",), self.runner.WORKER_TESTS["token-budget"])
+        self.assertIn("test_quality_images.py", self.runner.WORKER_TESTS["policy"])
         self.assertEqual(
             ("test_nl_worker.py", "test_nl_artist_injection.py"),
             self.runner.WORKER_TESTS["nl"],

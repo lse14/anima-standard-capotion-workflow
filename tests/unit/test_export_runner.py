@@ -57,10 +57,42 @@ class _BatchWorkerTransport:
   return ProtocolEnvelopeV1('1.0','response','r-'+request.messageId,'export','export','result',result,replyTo=request.messageId,jobId=request.jobId,configHash=request.configHash)
 
 class ExportRunnerTests(unittest.TestCase):
- def _runner(self,root,bad,conversions=None,*,schema_version=None):
+ def test_parallel_verification_never_uses_sqlite_from_worker_threads(self):
+  import threading
+  import time
+  from unittest.mock import patch
+  from anima_core.path_safety import sha256_file
+  with tempfile.TemporaryDirectory() as tmp:
+   db, service, job, runner = self._runner(Path(tmp), False, {}, count=17)
+   try:
+    active = peak = 0
+    lock = threading.Lock()
+    def verify(path):
+     nonlocal active, peak
+     with lock:
+      active += 1
+      peak = max(peak, active)
+     try:
+      time.sleep(0.005)
+      return sha256_file(path)
+     finally:
+      with lock: active -= 1
+    with patch("anima_core.export_runner.sha256_file", verify):
+     self.assertEqual("completed", runner.run())
+    self.assertIn(peak, range(2, 5))
+    self.assertEqual(17, db.module_summary(job, "export")["completed"])
+   finally:
+    db.close()
+    service.close()
+
+ def _runner(self,root,bad,conversions=None,*,schema_version=None,count=1):
   dataset=root/'d';dataset.mkdir();Image.new('RGB',(2,2)).save(dataset/'a.png');(dataset/'a.json').write_bytes(serialize_annotation_json({'quality':[],'count':'solo','character':'','series':'','artist':'','appearance':[],'tags':['ok'],'environment':[],'nl':''}))
   config_kwargs={} if schema_version is None else {'schemaVersion':schema_version}
   cfg=JobConfig(profile='e621',workMode='in_place',overwriteMode='incremental',sourceRoot=str(dataset),recursive=True,**config_kwargs);cfg.caption['enabled']=cfg.replace['enabled']=cfg.nl['enabled']=cfg.dropout['enabled']=False;cfg.classify['enabled']=True;cfg.classify['overwriteJson']=True;cfg.export['format']='json';cfg.tokenBudget['enabled']=False
+  cfg.moduleBatchSize["export"] = count
+  for i in range(1, count):
+   (dataset / f"b{i}.png").write_bytes((dataset / "a.png").read_bytes())
+   (dataset / f"b{i}.json").write_bytes((dataset / "a.json").read_bytes())
   catalog, _ = _write_test_resource_library(root, include_ocr=False)
   cfg.caption['resourceId']='tagger-default'; cfg.classify['resourceId']='classify-default'; cfg.replace['resourceId']='replace-default'; cfg.dropout['quality']['resourceId']='dropout-default'
   prep=JobPreparationService(root/'s.db', resource_catalog=catalog);job=prep.preflight(cfg.to_dict()).jobId;prep.confirm_workspace(job,confirmed=True,confirmed_rebuild=False);db=StateDatabase.open(root/'s.db')
@@ -94,6 +126,86 @@ class ExportRunnerTests(unittest.TestCase):
     with self.assertRaises(ExportRunnerError):r.run()
     self.assertEqual('failed',db.get_job(j)['status'])
    finally:db.close();p.close()
+
+ def test_bad_second_result_never_partially_settles_an_export_batch(self):
+  for failure in ("duplicate", "path", "digest", "stale", "boolean", "unsafe_path", "stale_after_issue"):
+   with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+    db, service, job, runner = self._runner(Path(tmp), False, {}, count=2)
+    try:
+     exchange = runner.transport.exchange
+     def corrupt(request):
+      response = exchange(request)
+      if request.method == "process_batch":
+       outcomes = response.payload["outcomes"]
+       if failure == "duplicate":
+        outcomes[1] = outcomes[0]
+       elif failure == "path":
+        outcomes[1]["relativeImagePath"] = "wrong.png"
+       elif failure == "digest":
+        outcomes[1]["artifacts"][0]["sha256"] = "0" * 64
+       elif failure == "boolean":
+        outcomes[0]["sampleId"] = True
+       elif failure == "unsafe_path":
+        outcomes[1]["artifacts"][0]["relativePath"] = "../foreign.json"
+       else:
+        if failure == "stale_after_issue":
+         outcomes[0].update(status="issue", code="final_json_invalid", fieldErrors=[{"code":"count_invalid"}])
+         del outcomes[0]["artifacts"]
+         del outcomes[0]["conversions"]
+        db.return_lease_to_pending(job, 2, lease_id=outcomes[1]["leaseId"])
+      return response
+     runner.transport.exchange = corrupt
+     with self.assertRaises(ExportRunnerError):
+      runner.run()
+     self.assertEqual(0, db.module_summary(job, "export")["completed"])
+     self.assertEqual(0, db.module_summary(job, "export")["failed"])
+     self.assertEqual([], db.page_issues(job, limit=10))
+     self.assertEqual(0, db.connection.execute("SELECT COUNT(*) FROM export_artifacts").fetchone()[0])
+     self.assertEqual(0, db.count_in_flight(job))
+    finally:
+     db.close()
+     service.close()
+
+ def test_export_splits_long_paths_before_hitting_the_frame_limit(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   db, service, job, runner = self._runner(Path(tmp), False, {}, count=40)
+   try:
+    original = db.get_leased_sample
+    def long_paths(*args, **kwargs):
+     row = dict(original(*args, **kwargs))
+     prefix = ("a" * 150 + "\\") * 99
+     for key in ("relative_image_path", "annotation_key"):
+      row[key] = prefix + row[key]
+     return row
+    db.get_leased_sample = long_paths
+    exchange = runner.transport.exchange
+    lengths = []
+    def capture(request):
+     if request.method == "process_batch":
+      lengths.append(len(json.dumps(request.payload, ensure_ascii=False).encode()))
+     return exchange(request)
+    runner.transport.exchange = capture
+    self.assertEqual("completed", runner.run())
+    self.assertLess(max(lengths), 1_048_576)
+    self.assertEqual(40, db.module_summary(job, "export")["completed"])
+   finally:
+    db.close()
+    service.close()
+
+ def test_export_batch_settles_its_artifact_index_and_counts_together(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   db, service, job, runner = self._runner(Path(tmp), False, {}, count=12)
+   try:
+    statements = []
+    db.connection.set_trace_callback(statements.append)
+    self.assertEqual("completed", runner.run())
+    db.connection.set_trace_callback(None)
+    self.assertEqual(12, db.module_summary(job, "export")["completed"])
+    self.assertEqual(12, db.connection.execute("SELECT COUNT(*) FROM export_artifacts").fetchone()[0])
+    self.assertLessEqual(sum(sql.startswith("COMMIT") for sql in statements), 5)
+   finally:
+    db.close()
+    service.close()
  def test_repair_matrix_requires_a_capable_enabled_module_for_every_error(self):
   with tempfile.TemporaryDirectory() as t:
    db,p,j,r=self._runner(Path(t),True)
@@ -123,6 +235,7 @@ class ExportRunnerTests(unittest.TestCase):
     self.assertEqual({'array_string_split':2,'array_duplicate_removed':1},summary.conversions)
     with self.assertRaises(ExportRunnerError):r._collect_conversions({'conversions':{'made_up_code':1}},{})
     with self.assertRaises(ExportRunnerError):r._collect_conversions({'conversions':{'array_string_split':'2'}},{})
+    with self.assertRaises(ExportRunnerError):r._collect_conversions({'conversions':{'array_string_split':10**30}},{})
    finally:db.close();p.close()
 
  def test_export_worker_leaves_ocr_sidecars_for_the_core_directory_commit(self):

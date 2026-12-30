@@ -76,6 +76,16 @@ def _verify_fingerprint(stream: BinaryIO, item: dict[str, object]) -> None:
         raise CaptionSourceFingerprintError("caption source file identity changed after preflight")
 
 
+def verify_current_source(dataset_root: Path, item: dict[str, object]) -> None:
+    """Recheck the current pathname after the tensor has waited or been used."""
+    path = resolve_image_path(dataset_root, str(item["relativeImagePath"]))
+    try:
+        with path.open("rb") as stream:
+            _verify_fingerprint(stream, item)
+    except OSError as exc:
+        raise CaptionSourceFingerprintError("caption source is unavailable after inference") from exc
+
+
 def load_image_rgb(dataset_root: Path, item: dict[str, object]):
     try:
         from PIL import Image, ImageFile, ImageOps
@@ -114,9 +124,12 @@ def load_image_rgb(dataset_root: Path, item: dict[str, object]):
                     source.load()
                     transposed = ImageOps.exif_transpose(source)
                     transposed.load()
-                    rgba = transposed.convert("RGBA")
-                    white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                    rgb = Image.alpha_composite(white, rgba).convert("RGB")
+                    if transposed.mode == "RGB" and "transparency" not in transposed.info:
+                        rgb = transposed
+                    else:
+                        rgba = transposed.convert("RGBA")
+                        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                        rgb = Image.alpha_composite(white, rgba).convert("RGB")
                 stream.seek(0)
                 with Image.open(stream) as verification:
                     verification.verify()
@@ -127,6 +140,40 @@ def load_image_rgb(dataset_root: Path, item: dict[str, object]):
     return rgb
 
 
+_PADDING_TILE_PIXELS = 4_194_304
+_MAX_INTERMEDIATE_PIXELS = 40_000_000
+
+
+def _resize_padded(image, width: int, height: int):
+    """Apply the frozen white padding and bicubic resize without a huge square."""
+    from PIL import Image
+
+    target = 448
+    if (width, height) == image.size:
+        return image.resize((target, target), Image.Resampling.BICUBIC)
+    left, top = (width - image.width) // 2, (height - image.height) // 2
+    if width * height <= _PADDING_TILE_PIXELS:
+        with Image.new("RGB", (width, height), "white") as canvas:
+            canvas.paste(image, (left, top))
+            return canvas.resize((target, target), Image.Resampling.BICUBIC)
+
+    # Pillow's bicubic filter is separable. Filter complete rows first, then
+    # the complete columns, so boundaries between strips never change pixels.
+    if target * max(width, height) > _MAX_INTERMEDIATE_PIXELS:
+        raise CaptionImageDecodeError("caption padding exceeds the intermediate pixel limit")
+    with Image.new("RGB", (target, height), "white") as rows:
+        if width == image.width:
+            rows.paste(image.resize((target, image.height), Image.Resampling.BICUBIC), (0, top))
+        else:
+            step = _PADDING_TILE_PIXELS // width
+            for start in range(0, image.height, step):
+                end = min(start + step, image.height)
+                with Image.new("RGB", (width, end - start), "white") as strip:
+                    strip.paste(image.crop((0, start, image.width, end)), (left, 0))
+                    rows.paste(strip.resize((target, strip.height), Image.Resampling.BICUBIC), (0, top + start))
+        return rows.resize((target, target), Image.Resampling.BICUBIC)
+
+
 def resize_for_model(image):
     try:
         from PIL import Image
@@ -134,10 +181,7 @@ def resize_for_model(image):
         raise CaptionImageDecodeError("Pillow is unavailable in the caption runtime") from exc
     if image.mode != "RGB" or image.width < 1 or image.height < 1:
         raise CaptionImageDecodeError("decoded image must be a non-empty RGB image")
-    padded_size = (max(image.width, 512), max(image.height, 512))
-    canvas = Image.new("RGB", padded_size, "white")
-    canvas.paste(image, ((padded_size[0] - image.width) // 2, (padded_size[1] - image.height) // 2))
-    return canvas.resize((448, 448), Image.Resampling.BICUBIC)
+    return _resize_padded(image, max(image.width, 512), max(image.height, 512))
 
 
 def image_to_tensor(image, mean: Sequence[float], std: Sequence[float]):
@@ -178,9 +222,7 @@ def wd_image_to_tensor(image):
     if image.mode != "RGB" or image.width < 1 or image.height < 1:
         raise CaptionImageDecodeError("decoded image must be a non-empty RGB image")
     size = max(image.width, image.height)
-    canvas = Image.new("RGB", (size, size), "white")
-    canvas.paste(image, ((size - image.width) // 2, (size - image.height) // 2))
-    resized = canvas.resize((448, 448), Image.Resampling.BICUBIC)
+    resized = _resize_padded(image, size, size)
     rgb = np.asarray(resized, dtype=np.float32)
     bgr = rgb[:, :, ::-1]
     return np.ascontiguousarray(bgr[None, ...], dtype=np.float32)

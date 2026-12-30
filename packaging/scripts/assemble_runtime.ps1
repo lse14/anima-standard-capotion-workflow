@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Wheelhouse,
     [Parameter(Mandatory = $true)][string]$OwnerSource,
     [Parameter(Mandatory = $true)][string]$BuildPython,
-    [string]$SharedSource,
+    [string[]]$SharedSource,
     [switch]$KeepSetuptools
 )
 
@@ -19,8 +19,10 @@ $owner = (Resolve-Path -LiteralPath $OwnerSource).Path
 $builder = (Resolve-Path -LiteralPath $BuildPython).Path
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 if (Test-Path -LiteralPath $destination) { throw "Destination runtime already exists: $destination" }
-if ($SharedSource) {
-    $shared = (Resolve-Path -LiteralPath $SharedSource).Path
+$sharedPackages = @()
+foreach ($package in $SharedSource) {
+    $shared = (Resolve-Path -LiteralPath $package).Path
+    $sharedPackages += $shared
     $projectPrefix = $project.TrimEnd([char[]]@('\', '/')) + [System.IO.Path]::DirectorySeparatorChar
     if (-not $shared.StartsWith($projectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw "SharedSource escapes project root: $shared" }
     foreach ($item in @((Get-Item -LiteralPath $shared -Force), (Get-Item -LiteralPath $project -Force))) {
@@ -48,7 +50,7 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Embedded pyth
 & $builder -B -I -m pip install --no-index --find-links $wheels --require-hashes --only-binary :all: --target (Join-Path $destination 'Lib\site-packages') -r $lock
 if ($LASTEXITCODE -ne 0) { throw "Offline hash-checked dependency installation failed" }
 Copy-Item -LiteralPath $owner -Destination (Join-Path $destination 'Lib\site-packages') -Recurse
-if ($SharedSource) {
+foreach ($shared in $sharedPackages) {
     $sharedTarget = Join-Path $destination ('Lib\site-packages\' + (Split-Path -Leaf $shared))
     if (Test-Path -LiteralPath $sharedTarget) { throw "SharedSource package name already exists in runtime: $sharedTarget" }
     Copy-Item -LiteralPath $shared -Destination (Join-Path $destination 'Lib\site-packages') -Recurse

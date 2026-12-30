@@ -1,37 +1,37 @@
 """Serialized core orchestration for the worker modules already wired in core."""
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import threading
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Callable
 
 from .contracts import (
     NL_MOSS_PROMPT_VERSION,
-    SampleIssue,
     job_config_supports_ocr_device,
     job_config_supports_token_budget,
     pipeline_module_ids,
-    sha256_json,
 )
 from .count_review_service import CountReviewService
 from .credentials import CredentialStoreError, DpapiCredentialStore
 from .db import StateDatabase
-from .db_primitives import repair_target_clause
-from .export_commit import ExportCommitCoordinator
-from .job_preflight import JobPreflightError, config_from_dict
+from .export_commit import ExportCommitCoordinator, ExportCommitStopped
+from .job_config import frozen_config
 from .launcher import WorkerLaunchError, WorkerLauncher
-from .nl_profiles import NlApiProfileStore
-from .nl_runner import NlApiCredentials
-from .overlay import BaselineView, OverlayLayout, WorkingAnnotationView
+from .lifecycle import JobOperationBusy, JobOperations, finish_stopped_cancellation
+from .locks import RetainedDatasetLocks
+from .nl_profiles import NlApiProfileStore, NlProfileError, NlProfileRollbackError
+from .nl_runtime import NlApiCredentials, request_policy
+from .overlay import OverlayLayout
 from .pipeline_dispatch import PipelineDispatchMixin, PipelineError, _RUNTIMES
-from .pipeline_recovery import PipelineRecoveryMixin
+from .pipeline_recovery import PipelineRecoveryMixin, _is_unstarted_paused_summary
 from .resource_catalog import ResourceCatalog, default_resource_library_root
-from .scheduler import FINAL_MODULE_STATUSES, BoundedScheduler, SchedulerError
+from .scheduler import FINAL_MODULE_STATUSES, QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError
 from .stdio_transport import StdioJsonlTransportError
-from .token_budget_overlay import TokenBudgetOverlayError, TokenBudgetOverlayWriter
+from .file_progress import FileProgress
+from .gpu_temperature import GpuGuard
+from .token_budget_gate import verify_export_budget
 
 
 def default_install_root() -> Path:
@@ -48,22 +48,15 @@ def default_install_root() -> Path:
 
 def _frozen_v10_config(job: object) -> dict[str, object]:
     try:
-        raw_config = json.loads(str(job["config_json"]))  # type: ignore[index]
-        config_hash = job["config_hash"]  # type: ignore[index]
-        schema_version = job["config_schema_version"]  # type: ignore[index]
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise PipelineError("frozen JobConfig is invalid JSON") from exc
-    if not isinstance(raw_config, dict) or not isinstance(config_hash, str) or sha256_json(raw_config) != config_hash:
-        raise PipelineError("frozen JobConfig hash does not match task record")
-    try:
-        config = config_from_dict(raw_config)
-    except (JobPreflightError, TypeError, ValueError) as exc:
+        return frozen_config(job).to_dict()
+    except (ValueError, TypeError) as exc:
         raise PipelineError(str(exc)) from exc
-    if config.config_hash != config_hash:
-        raise PipelineError("frozen JobConfig hash does not match task record")
-    if config.schemaVersion != schema_version:
-        raise PipelineError("frozen JobConfig schema version does not match the task record")
-    return raw_config
+
+
+def _require_open(operations: JobOperations) -> None:
+    # Called under the same lock used for shutdown's thread snapshot.
+    if operations.closing.is_set():
+        raise PipelineError("the application is closing")
 
 
 def _forced_cuda_start_gate(service: "PipelineService", job_id: str, job: object) -> None:
@@ -91,22 +84,6 @@ def _forced_cuda_start_gate(service: "PipelineService", job_id: str, job: object
         ) from exc
 
 
-def _is_unstarted_paused_summary(summary: object) -> bool:
-    try:
-        return (
-            summary["status"] == "paused"  # type: ignore[index]
-            and int(summary["completed"]) == 0  # type: ignore[index]
-            and int(summary["failed"]) == 0  # type: ignore[index]
-            and int(summary["skipped"]) == 0  # type: ignore[index]
-            and int(summary["issue_count"]) == 0  # type: ignore[index]
-            and int(summary["worker_restart_count"]) == 0  # type: ignore[index]
-            and summary["started_at"] is None  # type: ignore[index]
-            and summary["finished_at"] is None  # type: ignore[index]
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
-
-
 class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
     """Owns background threads, while individual runners own bounded module work."""
 
@@ -131,7 +108,10 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
         )
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
-        self._api_config_lock = threading.Lock()
+        self.file_progress = FileProgress()
+        self.gpu_guard = GpuGuard()
+        self.job_operations = JobOperations()
+        self._recovery_locks = RetainedDatasetLocks()
 
     def update_nl_api_config(self, job_id: str, payload: dict[str, object]) -> dict[str, object]:
         """Queue a connection-only API revision for the next NL batch.
@@ -140,13 +120,12 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
         started its current batch continues with its existing hello revision;
         the queued revision is exposed to the control plane immediately.
         """
-        with self._api_config_lock:
+        with self.profile_store.edit():
             database = StateDatabase.open(self.database_path)
             try:
                 job = database.get_job(job_id)
                 if str(job["status"]) not in {"running", "paused", "reviewing", "preparing_workspace"}:
                     raise PipelineError("NL API settings can only change before or during an active task")
-                current = database.get_nl_api_runtime_override(job_id)
                 task_revision = database.get_nl_api_task_revision(job_id)
                 expected = payload.get("expectedTaskRevision")
                 if type(expected) is not int or expected != task_revision:
@@ -158,10 +137,18 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                 expected_profile = payload.get("expectedProfileRevision")
                 if type(expected_profile) is not int or profile.revision != expected_profile:
                     raise PipelineError("profile_revision_conflict")
+                try:
+                    request_policy(payload.get("policy", {}), batch_size=1, sample_count=int(job["sample_count"]))
+                except ValueError as exc:
+                    raise PipelineError(str(exc)) from exc
                 profile_snapshot = self.profile_store.snapshot_document()
                 updated = None
                 try:
                     with database.transaction(immediate=True):
+                        if database.get_nl_api_task_revision(job_id) != expected:
+                            raise PipelineError("api_task_revision_conflict")
+                        if database.get_job(job_id)["status"] not in {"running", "paused", "reviewing", "preparing_workspace"}:
+                            raise PipelineError("NL API settings can only change before or during an active task")
                         updated = self.profile_store.save(
                             type(profile)(
                                 profile.profileId, str(payload["endpoint"]), str(payload["model"]),
@@ -175,7 +162,8 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                         )
                         next_revision = task_revision + 1
                         runtime = {
-                            "revision": updated.revision, "protocol": updated.protocol, "providerLabel": updated.providerLabel,
+                            "profileId": updated.profileId, "revision": updated.revision,
+                            "protocol": updated.protocol, "providerLabel": updated.providerLabel,
                             "endpoint": updated.endpoint, "model": updated.model, "backupModel": updated.backupModel,
                             "credentialRef": updated.apiCredentialRef, "jsonMode": updated.jsonMode,
                             "policy": updated.policy, "appliedAt": updated.updatedAt,
@@ -188,63 +176,74 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                         try:
                             self.profile_store.restore_document(profile_snapshot)
                         except Exception as rollback_error:
-                            raise PipelineError("NL API profile rollback failed") from rollback_error
+                            raise NlProfileRollbackError("NL API profile rollback failed") from rollback_error
                     raise
                 return {"taskRevision": next_revision, "profileRevision": updated.revision, "apiRuntime": runtime, "effective": "next_batch"}
+            except NlProfileError as exc:
+                raise PipelineError("NL API profile is invalid or unavailable") from exc
             finally:
                 database.close()
 
-    def pending_nl_api_credentials(self, job_id: str) -> NlApiCredentials | None:
-        database = StateDatabase.open(self.database_path)
-        try:
-            pending = database.get_nl_api_runtime_override(job_id)
-        finally:
-            database.close()
-        runtime = pending.get("runtime") if isinstance(pending, dict) else None
+    def pending_nl_api_credentials(
+        self, job_id: str, *, database: StateDatabase | None = None,
+    ) -> NlApiCredentials | None:
+        # In the hot path this is the runner's own thread-local connection.
+        with (nullcontext(database) if database is not None else closing(StateDatabase.open(self.database_path))) as db:
+            pending = db.get_nl_api_runtime_override(job_id)
+        if not isinstance(pending, dict) or type(pending.get("taskRevision")) is not int:
+            return None
+        runtime = pending.get("runtime")
         if not isinstance(runtime, dict):
             return None
         try:
             secret = self.credential_store.load(str(runtime["credentialRef"]))
-            return NlApiCredentials(
-                str(runtime["endpoint"]), str(runtime["model"]), secret,
-                runtime.get("backupModel") if isinstance(runtime.get("backupModel"), str) else None,
-                str(runtime.get("protocol", "openai_chat_completions")),
-                str(runtime.get("providerLabel", "gemini-relay")),
-                str(runtime.get("jsonMode", "prompt_only")), int(runtime["revision"]),
-                dict(runtime.get("policy", {})) if isinstance(runtime.get("policy"), dict) else None,
-            )
+            return NlApiCredentials.from_runtime(runtime, secret, task_revision=pending["taskRevision"])
         except (CredentialStoreError, KeyError, TypeError, ValueError):
             return None
 
-    def mark_nl_api_runtime_applied(self, job_id: str, credentials: NlApiCredentials) -> None:
-        database = StateDatabase.open(self.database_path)
-        try:
-            pending = database.get_nl_api_runtime_override(job_id)
-            runtime = pending.get("runtime") if isinstance(pending, dict) else None
-            if isinstance(runtime, dict) and int(runtime.get("revision", 0)) == credentials.revision:
-                database.apply_nl_api_runtime_override(job_id, runtime)
-        finally:
-            database.close()
+    def mark_nl_api_runtime_applied(
+        self, job_id: str, credentials: NlApiCredentials, *, database: StateDatabase | None = None,
+    ) -> None:
+        with (nullcontext(database) if database is not None else closing(StateDatabase.open(self.database_path))) as db:
+            with db.transaction(immediate=True):
+                pending = db.get_nl_api_runtime_override(job_id)
+                if (not isinstance(pending, dict) or credentials.taskRevision is None
+                        or pending.get("taskRevision") != credentials.taskRevision):
+                    return
+                runtime = pending.get("runtime")
+                if isinstance(runtime, dict) and runtime.get("revision") == credentials.revision:
+                    db.apply_nl_api_runtime_override(job_id, runtime)
 
     def start(self, job_id: str) -> None:
-        with self._lock:
-            if job_id in self._threads:
-                raise PipelineError("job pipeline is already running")
-            database = StateDatabase.open(self.database_path)
-            try:
+        try:
+            with self.job_operations.claim(job_id, starting=True), closing(StateDatabase.open(self.database_path)) as database:
+                with self._lock:
+                    if job_id in self._threads:
+                        raise PipelineError("job pipeline is already running")
                 job = database.get_job(job_id)
                 if job["status"] != "preparing_workspace":
                     raise PipelineError("only a prepared workspace can start its module pipeline")
+                # The GPU probe may take seconds. Hold only this job's claim,
+                # without a database transaction or the global control lock.
                 _forced_cuda_start_gate(self, job_id, job)
-            finally:
-                database.close()
-            thread = threading.Thread(target=self._thread_main, args=(job_id, False), daemon=True, name=f"anima-{job_id[:12]}")
-            self._threads[job_id] = thread
-            try:
-                thread.start()
-            except Exception:
-                self._threads.pop(job_id, None)
-                raise
+                with self._lock:
+                    _require_open(self.job_operations)
+                    current = database.get_job(job_id)
+                    if job_id in self._threads or any(
+                        current[key] != job[key] for key in ("status", "config_hash", "config_json", "overlay_root")
+                    ):
+                        raise PipelineError("prepared workspace changed during startup")
+                    thread = threading.Thread(
+                        target=self._thread_main, args=(job_id, False), daemon=True, name=f"anima-{job_id[:12]}",
+                    )
+                    self._threads[job_id] = thread
+                    try:
+                        thread.start()
+                    except Exception:
+                        self._threads.pop(job_id, None)
+                        raise
+        except JobOperationBusy as exc:
+            raise PipelineError(str(exc)) from exc
 
     def is_running(self, job_id: str) -> bool:
         with self._lock:
@@ -351,6 +350,7 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
     def resume(self, job_id: str) -> bool:
         """Resume a paused current module, starting a thread only when needed."""
         with self._lock:
+            _require_open(self.job_operations)
             if job_id in self._threads:
                 raise PipelineError("task pipeline is still settling; retry resume")
             resuming_token_budget_review = False
@@ -369,11 +369,8 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                         raise PipelineError("only a Token Budget-capable review can continue to Export")
                     if database.count_unresolved_blocking_issues(job_id):
                         return False
-                    # The gate pages issues/samples and reads overlay files.  It must
-                    # run before taking SQLite's write lock so cancellation remains
-                    # available while this potentially slow verification runs.
-                    if not self._token_budget_export_gate(database, job_id, config):
-                        return False
+                    # The pipeline thread verifies the full working set once before
+                    # Export. Never perform dataset IO while holding the service lock.
                     with database.transaction(immediate=True):
                         current = database.get_job(job_id)
                         if current["status"] in {"cancelling", "cancelled_recoverable"}:
@@ -461,6 +458,7 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                 # finally block needs the same lock to finish unregistering.
                 settling_thread.join(timeout=1.0)
         with self._lock:
+            _require_open(self.job_operations)
             database = StateDatabase.open(self.database_path)
             thread: threading.Thread | None = None
             try:
@@ -507,12 +505,18 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
             threads = tuple(self._threads.values())
         for thread in threads:
             thread.join(timeout=5)
+        with self._lock:
+            self._recovery_locks.park_stopped(set(self._threads))
 
     def shutdown(self) -> None:
         """Request recoverable cancellation before the local control plane exits."""
+        # A recovery is either abandoned before mutation or has registered
+        # its replacement pipeline by the time we snapshot the threads.
+        self.job_operations.shutdown()
         with self._lock:
             active = tuple(self._threads.items())
         if not active:
+            self._recovery_locks.park_stopped(set())
             return
         database = StateDatabase.open(self.database_path)
         try:
@@ -529,13 +533,29 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
         # overlay artifact. The launcher has a bounded wait and never force-kills.
         for _, thread in active:
             thread.join()
+        self._recovery_locks.park_stopped(set())
 
     def _thread_main(self, job_id: str, resume_current: bool = False) -> None:
         try:
             self._run(job_id, resume_current=resume_current)
         finally:
+            # Open outside the control lock. Keep the thread registered until
+            # the final connection closes so shutdown cannot overtake it.
+            try:
+                database = StateDatabase.open(self.database_path)
+            except Exception:
+                with self._lock:
+                    self._threads.pop(job_id, None)
+                raise
             with self._lock:
-                self._threads.pop(job_id, None)
+                try:
+                    with closing(database):
+                        if database.get_job(job_id)["status"] == "cancelling":
+                            finish_stopped_cancellation(database, job_id)
+                except KeyError:
+                    pass  # The user already removed the finished job.
+                finally:
+                    self._threads.pop(job_id, None)
 
     def _run_module_with_restarts(
         self, database: StateDatabase, scheduler: BoundedScheduler, job_id: str, module_id: str, config: dict[str, object],
@@ -555,93 +575,7 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                     return str(job["status"])
                 return str(database.module_summary(job_id, module_id)["status"])
 
-    @staticmethod
-    def _token_budget_export_gate(database: StateDatabase, job_id: str, config: dict[str, object]) -> bool:
-        section = config.get("tokenBudget")
-        if not job_config_supports_token_budget(config.get("schemaVersion")) or not isinstance(section, dict) or section.get("enabled") is not True:
-            return True
-        max_tokens = section.get("maxTokens")
-        caption_format = config.get("captionFormat")
-        job = database.get_job(job_id)
-        if type(max_tokens) is not int or max_tokens < 1 or not isinstance(caption_format, dict) or not isinstance(job["overlay_root"], str):
-            raise PipelineError("frozen Token Budget export gate configuration is invalid")
-        layout = OverlayLayout.open_existing(str(job["overlay_root"]), job_id)
-        writer = TokenBudgetOverlayWriter(database, layout, WorkingAnnotationView(BaselineView(layout.dataset_root), layout), job_id)
-        failed = False
-        blocking_samples: set[int] = set()
-        issue_after_sample_id: int | None = None
-        issue_after_issue_id: str | None = None
-        while True:
-            issues = database.page_issues(
-                job_id,
-                after_sample_id=issue_after_sample_id,
-                after_issue_id=issue_after_issue_id,
-                limit=500,
-            )
-            if not issues:
-                break
-            for issue in issues:
-                if (
-                    issue["module_id"] == "token_budget"
-                    and issue["resolved_at"] is None
-                    and bool(issue["blocking"])
-                ):
-                    sample_id = int(issue["sample_id"])
-                    sample_state = database.get_sample_state(job_id, sample_id)
-                    if sample_state["status"] not in {"failed", "skipped"}:
-                        blocking_samples.add(sample_id)
-            issue_after_sample_id = int(issues[-1]["sample_id"])
-            issue_after_issue_id = str(issues[-1]["issue_id"])
-        cursor: int | None = None
-        target_clause, target_parameters = repair_target_clause(
-            database.connection, job_id, "export",
-        )
-        while True:
-            cursor_clause = "" if cursor is None else " AND s.sample_id>?"
-            parameters: list[object] = [job_id]
-            if cursor is not None:
-                parameters.append(cursor)
-            parameters.extend(target_parameters)
-            parameters.append(500)
-            page = list(database.connection.execute(
-                """SELECT s.* FROM samples AS s
-                   WHERE s.job_id=? AND s.in_processing_scope=1"""
-                + cursor_clause + target_clause + " ORDER BY s.sample_id LIMIT ?",
-                parameters,
-            ))
-            if not page:
-                break
-            cursor = int(page[-1]["sample_id"])
-            for row in page:
-                if not bool(row["in_processing_scope"]):
-                    continue
-                sample_id = int(row["sample_id"])
-                sample_state = database.get_sample_state(job_id, sample_id)
-                if sample_state["status"] in {"failed", "skipped"}:
-                    continue
-                if sample_id in blocking_samples:
-                    failed = True
-                    continue
-                try:
-                    writer.record_for_export(sample_id=sample_id, annotation_key=str(row["annotation_key"]), caption_format=caption_format, max_tokens=max_tokens)
-                except TokenBudgetOverlayError:
-                    failed = True
-                    database.upsert_issue(SampleIssue(
-                        issueId=hashlib.sha256(f"{job_id}\0{sample_id}\0token_budget\0token_budget_export_gate_failed".encode("utf-8")).hexdigest(),
-                        jobId=job_id, sampleId=sample_id, relativeImagePath=str(row["relative_image_path"]),
-                        moduleId="token_budget", code="token_budget_export_gate_failed", severity="error", blocking=True,
-                        retriable=True, message="Token Budget verification failed before Export", attempt=0,
-                        repairStartModule="token_budget",
-                    ))
-        if failed:
-            with database.transaction(immediate=True):
-                current = database.get_job(job_id)
-                if current["status"] == "running" and current["current_module_id"] == "token_budget":
-                    database.set_job_status(job_id, "reviewing", current_module_id="token_budget")
-                elif current["status"] == "exporting" and current["current_module_id"] == "export":
-                    database.set_job_status(job_id, "reviewing", current_module_id="token_budget")
-            return False
-        return True
+    _token_budget_export_gate = staticmethod(verify_export_budget)
 
     def _run(self, job_id: str, *, resume_current: bool = False) -> None:
         database = StateDatabase.open(self.database_path)
@@ -655,7 +589,14 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                 raise PipelineError(str(exc)) from exc
             if resume_current:
                 try:
-                    modules = modules[modules.index(str(job["current_module_id"])):]
+                    index = modules.index(str(job["current_module_id"]))
+                    summaries = {row["module_id"]: row["status"] for row in database.module_summaries(job_id)}
+                    # A v10 task may already have committed pages for its
+                    # successor. Never restart a settled predecessor or skip
+                    # Export, whose directory commit follows queue completion.
+                    while index < len(modules) - 1 and summaries.get(modules[index]) in FINAL_MODULE_STATUSES:
+                        index += 1
+                    modules = modules[index:]
                 except ValueError as exc:
                     raise PipelineError("interrupted job has no recoverable current module") from exc
             for module_id in modules:
@@ -664,8 +605,15 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                     current = database.get_job(job_id)["current_module_id"]
                     database.set_job_status(job_id, "reviewing", current_module_id=str(current or "dropout"))
                     return
-                if module_id == "export" and not self._token_budget_export_gate(database, job_id, config):
-                    return
+                if module_id == "export":
+                    with self.file_progress.track(job_id) as report:
+                        passed = self._token_budget_export_gate(
+                            database, job_id, config, lambda done, total: report("checking_budget", done, total),
+                        )
+                    if not passed or database.get_job(job_id)["status"] in {
+                        "paused", "cancelling", "cancelled_recoverable", "discarded", "interrupted", "failed",
+                    }:
+                        return
                 nl_config = config.get("nl")
                 moss_nl = (
                     isinstance(nl_config, dict)
@@ -688,7 +636,7 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                         # MOSS sidecars are standalone captions and must not be changed by NL dropout.
                         enabled = enabled and not moss_nl and any(child["enabled"] for child in children)
                 state = scheduler.start_module(job_id, module_id, enabled=enabled)
-                if state == "paused":
+                if state in {"paused", "cancelled_recoverable"}:
                     return
                 if state in FINAL_MODULE_STATUSES:
                     # Resume after a crash that landed between finish_module() and the
@@ -703,26 +651,31 @@ class PipelineService(PipelineRecoveryMixin, PipelineDispatchMixin):
                         finished = self._run_module_with_restarts(database, scheduler, job_id, module_id, config)
                 else:
                     finished = state
-                if finished in {"paused", "reviewing", "cancelling"}:
+                if finished in {"paused", "reviewing", "cancelling", "cancelled_recoverable"}:
                     if finished == "cancelling" and not database.count_in_flight(job_id):
                         database.settle_cancellation(job_id)
                     return
                 if module_id == "export":
-                    if finished == "completed_with_issues":
-                        database.set_job_status(job_id, "reviewing", current_module_id="export")
-                        return
-                    if finished != "completed":
-                        raise PipelineError(f"Export module did not complete: {finished}")
-                    job = database.get_job(job_id)
-                    if job["status"] != "exporting":
-                        database.set_job_status(job_id, "exporting", current_module_id="export")
+                    with database.transaction(immediate=True):
+                        job = database.get_job(job_id)
+                        if job["status"] in QUEUE_STOP_STATUSES:
+                            return
+                        if finished == "completed_with_issues":
+                            database.set_job_status(job_id, "reviewing", current_module_id="export")
+                            return
+                        if finished != "completed":
+                            raise PipelineError(f"Export module did not complete: {finished}")
+                        if job["status"] != "exporting":
+                            database.set_job_status(job_id, "exporting", current_module_id="export")
                     layout = OverlayLayout.open_existing(str(job["overlay_root"]), job_id)
-                    ExportCommitCoordinator(database, layout, job_id=job_id).commit()
-                    database.resolve_repaired_parent_issues(job_id)
+                    with self.file_progress.track(job_id) as report:
+                        ExportCommitCoordinator(database, layout, job_id=job_id, report=report).commit_task()
                     return
+        except ExportCommitStopped:
+            return  # _thread_main settles only after all work has stopped.
         except Exception:
             job = database.get_job(job_id)
-            if job["status"] not in {"cancelled_recoverable", "failed", "succeeded", "succeeded_with_issues"}:
+            if job["status"] not in {"interrupted", "cancelled_recoverable", "failed", "succeeded", "succeeded_with_issues"}:
                 database.set_job_status(job_id, "failed", current_module_id=str(job["current_module_id"] or "workspace"))
             raise
         finally:

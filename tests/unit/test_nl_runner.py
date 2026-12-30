@@ -20,7 +20,7 @@ from anima_core.nl_protocol import NlProtocolError, validate_nl
 from anima_core.nl_runner import NlApiCredentials, NlRunner, NlRunnerError, build_short_rewrite_item, nl_http_attempt_budget, nl_request_projection, pending_api_decisions
 from anima_core.ocr_sidecar import parse_ocr_sidecar, serialize_ocr_sidecar
 from anima_core.overlay import BaselineView, OverlayLayout, WorkingAnnotationView
-from anima_core.path_safety import windows_key
+from anima_core.path_safety import file_fingerprint, windows_key
 from anima_core.scheduler import BoundedScheduler
 from anima_core.stdio_transport import StdioJsonlTransportError
 from anima_core.worker_protocol import ProtocolEnvelopeV1
@@ -150,7 +150,7 @@ class FakeNlTransport:
         items = []
         for item in request.payload["items"]:
             if self.issue_code and (self.issue_sample_ids is None or item["sampleId"] in self.issue_sample_ids):
-                items.append({"schemaVersion": 1, "payloadType": "nl_issue", "sampleId": item["sampleId"], "leaseId": item["leaseId"], "relativeImagePath": item["relativeImagePath"], "code": self.issue_code, "severity": "error", "blocking": True, "retriable": False, "message": "simulated API failure", "httpAttempts": self.http_attempts})
+                items.append({"schemaVersion": 1, "payloadType": "nl_issue", "sampleId": item["sampleId"], "leaseId": item["leaseId"], "relativeImagePath": item["relativeImagePath"], "code": self.issue_code, "severity": "error", "blocking": True, "retriable": False, "message": "API returned HTTP 503", "httpAttempts": self.http_attempts})
             else:
                 result = {"schemaVersion": 1, "payloadType": "nl_result", "sampleId": item["sampleId"], "leaseId": item["leaseId"], "relativeImagePath": item["relativeImagePath"], "nl": self.nl, "requestId": "request-1", "usage": {"total_tokens": 10}, "httpAttempts": self.http_attempts}
                 if self.response_protocol == "nl-moss-v1":
@@ -201,7 +201,18 @@ class NlFixture:
             self.config.replace.update({"enabled": False, "indexMode": "bundled"})
         self.config.caption["enabled"] = self.config.classify["enabled"] = self.config.replace["enabled"] = False
         self.database.insert_job({"job_id": "job-nl", "config_schema_version": schema_version, "config_json": json.dumps(self.config.to_dict()), "config_hash": self.config.config_hash, "profile": profile, "work_mode": "in_place", "overwrite_mode": "incremental", "source_root": str(self.dataset), "output_root": None, "dataset_root": str(self.dataset), "dataset_root_key": windows_key(self.dataset), "manifest_schema_version": 1, "recursive": 0, "sample_count": sample_count, "manifest_generated_at": "2026-07-24T00:00:00Z", "status": "ready", "current_module_id": None, "last_event_id": 0, "pinned": 0, "api_budget_extra": 0, "api_budget_revision": 0, "overlay_root": str(self.layout.root), "commit_journal_path": None, "resume_status": None, "created_at": "2026-07-24T00:00:00Z", "started_at": None, "cancel_requested_at": None, "finished_at": None})
-        self.database.insert_samples("job-nl", [{"sample_id": sample_id, "relative_image_path": ("sample" if sample_id == 1 else f"sample-{sample_id}") + ".png", "annotation_key": "sample" if sample_id == 1 else f"sample-{sample_id}", "source": profile, "in_processing_scope": True, "image_format": "png", "image_frame_count": 1, "original_txt_state": "missing_or_blank", "original_json_state": "nonblank" if working_json else "missing_or_blank", "image_file_id": f"volume:{sample_id}", "image_size": 15, "image_mtime_ns": sample_id} for sample_id in range(1, sample_count + 1)])
+        def sample(sample_id: int) -> dict[str, object]:
+            key = "sample" if sample_id == 1 else f"sample-{sample_id}"
+            fingerprint = file_fingerprint(self.dataset / f"{key}.png")
+            return {
+                "sample_id": sample_id, "relative_image_path": f"{key}.png", "annotation_key": key,
+                "source": profile, "in_processing_scope": True, "image_format": "png", "image_frame_count": 1,
+                "original_txt_state": "missing_or_blank", "original_json_state": "nonblank" if working_json else "missing_or_blank",
+                "image_file_id": fingerprint["file_id"], "image_size": fingerprint["size"],
+                "image_mtime_ns": fingerprint["mtime_ns"],
+            }
+
+        self.database.insert_samples("job-nl", (sample(i) for i in range(1, sample_count + 1)))
         self.scheduler = BoundedScheduler(self.database, lease_id_factory=lambda: "lease-nl")
         self.writer = NlOverlayWriter(self.database, self.layout, WorkingAnnotationView(BaselineView(self.dataset), self.layout), "job-nl")
         if schema_version != 10:
@@ -225,6 +236,30 @@ class NlFixture:
 
 
 class NlProtocolValidationTests(unittest.TestCase):
+    def test_nl_issues_keep_local_reasons_and_never_forward_untrusted_response_text(self):
+        from anima_core.nl_protocol import NlProtocolError, parse_outcomes
+        item = {
+            "schemaVersion": 1, "payloadType": "nl_issue", "sampleId": 1, "leaseId": "lease",
+            "relativeImagePath": "sample.png", "code": "nl_api_unavailable", "severity": "error",
+            "blocking": True, "retriable": False, "message": "", "httpAttempts": 1,
+        }
+        payload = {"schemaVersion": 1, "payloadType": "nl_process_result", "items": [item]}
+        def parse(message):
+            item["message"] = message
+            return parse_outcomes(payload, {(1, "lease"): "sample.png"})[0].message
+        for reason in ("API returned HTTP 429", "network failure: ReadTimeout", "NL appears truncated"):
+            self.assertEqual(reason, parse(reason))
+        for unsafe in ("Authorization: Bearer private", '{"choices":[{"message":"private"}]}',
+                       "data:image/png;base64,private", "error: sk-private", "private\ntext", "私" * 1024):
+            with self.subTest(unsafe=unsafe[:28]):
+                result = parse(unsafe)
+                self.assertNotIn("private", result)
+                self.assertLessEqual(len(result.encode()), 1024)
+                self.assertIn("nl_api_unavailable", result)
+        item["code"] = "Authorization: Bearer private"
+        with self.assertRaises(NlProtocolError):
+            parse("NL appears truncated")
+
     def test_core_gate_rejects_localized_moderation_text(self) -> None:
         # F29: the last gate before the overlay only knew fixed English refusals.
         for refusal in (
@@ -253,6 +288,74 @@ class NlRunnerTests(unittest.TestCase):
                 fixture.refresh_config()
                 with self.assertRaisesRegex(NlRunnerError, "image"):
                     fixture.runner(FakeNlTransport(), NlApiCredentials("https://example.test/v1", "model", "secret")).run()
+            finally:
+                fixture.close()
+
+    def test_mismatched_image_before_batch_never_reaches_worker_or_history(self) -> None:
+        for mode in ("standard", "moss", "reused", "missing_moss"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                fixture = NlFixture(Path(temporary), baseline_nl="old" if mode == "reused" else "", sample_count=2)
+                try:
+                    fixture.config.nl.update({"apiEnabled": True, "useImage": True, "reuseOriginalNl": mode == "reused"})
+                    if "moss" in mode:
+                        fixture.config.nl.update({"promptVersion": NL_MOSS_PROMPT_VERSION, "captionPreset": "moss-general"})
+                    fixture.refresh_config()
+                    image = fixture.dataset / "sample.png"
+                    if mode == "missing_moss":
+                        image.unlink()
+                    else:
+                        replacement = image.with_suffix(".new")
+                        replacement.write_bytes(b"unrelated-image")
+                        # Size and timestamp stay identical. Only the file ID distinguishes this change.
+                        import os
+                        stamp = image.stat().st_mtime_ns
+                        os.utime(replacement, ns=(stamp, stamp))
+                        replacement.replace(image)
+                    transport = FakeNlTransport()
+                    status = fixture.runner(transport, NlApiCredentials("https://example.test", "model", "test")).run()
+                    self.assertEqual("completed_with_issues", status)
+                    sent = [i["sampleId"] for r in transport.requests if r.method == "process_batch" for i in r.payload["items"]]
+                    self.assertEqual([] if mode == "reused" else [2], sent)
+                    issue = fixture.database.page_issues("job-nl", limit=1)[0]
+                    self.assertEqual("nl_image_missing" if mode == "missing_moss" else "nl_source_fingerprint_mismatch", issue["code"])
+                    self.assertEqual("failed", fixture.database.get_sample_state("job-nl", 1)["status"])
+                    self.assertEqual("completed", fixture.database.get_sample_state("job-nl", 2)["status"])
+                    self.assertEqual(0, fixture.database.connection.execute("SELECT count(*) FROM nl_history WHERE sample_id=1").fetchone()[0])
+                finally:
+                    fixture.close()
+
+    def test_image_changed_in_flight_charges_attempt_without_staging_mismatched_text(self) -> None:
+        for moss in (False, True):
+            with self.subTest(moss=moss), tempfile.TemporaryDirectory() as temporary:
+                fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=2)
+                try:
+                    fixture.config.nl.update({"apiEnabled": True, "useImage": True, "reuseOriginalNl": False})
+                    if moss:
+                        fixture.config.nl.update({"promptVersion": NL_MOSS_PROMPT_VERSION, "captionPreset": "moss-general"})
+                    fixture.refresh_config()
+                    image = fixture.dataset / "sample.png"
+                    transport = FakeNlTransport(after_process=lambda _: image.write_bytes(b"changed"))
+                    status = fixture.runner(transport, NlApiCredentials("https://example.test", "model", "test")).run()
+                    self.assertEqual("completed_with_issues", status)
+                    self.assertEqual("failed", fixture.database.get_sample_state("job-nl", 1)["status"])
+                    self.assertEqual("completed", fixture.database.get_sample_state("job-nl", 2)["status"])
+                    self.assertEqual("nl_source_fingerprint_mismatch", fixture.database.page_issues("job-nl", limit=1)[0]["code"])
+                    self.assertEqual(2, fixture.database.module_diagnostic_count("job-nl", "nl", "nl_http_attempts"))
+                    self.assertEqual(0, pending_api_decisions(fixture.database, "job-nl"))
+                    self.assertFalse(fixture.layout.moss_sidecar_path("sample.png").exists())
+                    self.assertFalse(fixture.layout.annotation_path("sample", ".json").exists())
+                    self.assertEqual(0, fixture.database.connection.execute("SELECT count(*) FROM nl_history WHERE sample_id=1").fetchone()[0])
+                finally:
+                    fixture.close()
+
+    def test_history_cannot_rebind_old_text_to_a_different_image(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="")
+            try:
+                (fixture.dataset / "sample.png").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    fixture.database.archive_nl_for_sample("job-nl", 1, source="manual", text="caption for original image")
+                self.assertEqual(0, fixture.database.connection.execute("SELECT count(*) FROM nl_history").fetchone()[0])
             finally:
                 fixture.close()
 
@@ -332,7 +435,7 @@ class NlRunnerTests(unittest.TestCase):
                     issue = fixture.database.page_issues("job-nl", limit=1)[0]
                     self.assertEqual("completed_with_issues", status)
                     self.assertEqual((issue_code, 0, 0), (issue["code"], issue["blocking"], issue["retriable"]))
-                    self.assertEqual("simulated API failure", issue["message"])
+                    self.assertEqual("API returned HTTP 503", issue["message"])
                     self.assertEqual("failed", fixture.database.get_sample_state("job-nl", 1)["status"])
                     self.assertEqual(0, fixture.database.count_unresolved_blocking_issues("job-nl"))
                     for module_id in ("count_review", "dropout", "token_budget"):
@@ -441,6 +544,18 @@ class NlRunnerTests(unittest.TestCase):
         finally:
             sys.path.remove(str(worker_source))
 
+    def test_short_rewrite_rejects_malformed_metadata_before_transport(self) -> None:
+        kwargs = dict(
+            sample_id=1, lease_id="lease", relative_image_path="image.png", image_path=None,
+            caption_preset="general", primary_character_name=None, user_supplement="",
+            json_context="{}", ocr_context=None, current_nl="",
+        )
+        for bad in ({"caption_preset": []}, {"ocr_context": {"items": [[{}, "text"]]}},
+                    {"json_context": "[" * 2000 + "]" * 2000},
+                    {"json_context": '{"count":1,"count":2}'}, {"json_context": "1e400"}):
+            with self.subTest(field=next(iter(bad))), self.assertRaises(ValueError):
+                build_short_rewrite_item(**(kwargs | bad))
+
     def test_short_rewrite_omits_all_ocr_when_the_final_untrusted_context_is_too_large(self) -> None:
         json_context = json.dumps({"tags": ["x" * 240_000]}, ensure_ascii=False, separators=(",", ":"))
         item = build_short_rewrite_item(
@@ -523,7 +638,7 @@ class NlRunnerTests(unittest.TestCase):
                     try:
                         nested_image = fixture.dataset / "001_主角" / "sample.png"
                         nested_image.parent.mkdir(parents=True)
-                        nested_image.write_bytes((fixture.dataset / "sample.png").read_bytes())
+                        (fixture.dataset / "sample.png").rename(nested_image)
                         fixture.database.connection.execute(
                             "UPDATE samples SET relative_image_path=? WHERE job_id=? AND sample_id=1",
                             ("001_主角\\sample.png", "job-nl"),
@@ -1084,6 +1199,23 @@ class NlRunnerTests(unittest.TestCase):
             finally:
                 fixture.close()
 
+    def test_last_allowed_nl_reply_cannot_overwrite_a_concurrent_job_cancellation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=3)
+            try:
+                fixture.config.nl.update(apiEnabled=True, reuseOriginalNl=False, useImage=True, useFullJson=True,
+                                         systemPrompt="describe", apiPolicy={"maxHttpAttempts": 3})
+                fixture.refresh_config()
+                transport = FakeNlTransport(after_process=lambda _: fixture.database.begin_cancellation("job-nl"))
+                status = fixture.runner(transport, NlApiCredentials("https://example.test", "main", "secret")).run()
+                self.assertEqual("cancelling", status)
+                self.assertEqual(status, fixture.database.get_job("job-nl")["status"])
+                self.assertEqual(0, fixture.database.count_in_flight("job-nl"))
+                self.assertEqual(3, fixture.database.module_diagnostic_count("job-nl", "nl", "nl_http_attempts"))
+                self.assertEqual(1, transport.process)
+            finally:
+                fixture.close()
+
     def test_default_http_budget_follows_candidate_count(self) -> None:
         # F30: the default budget was a dataset-independent constant of 10000 attempts.
         self.assertEqual((11, 2, 0), (nl_http_attempt_budget(10), nl_http_attempt_budget(1), nl_http_attempt_budget(0)))
@@ -1137,6 +1269,27 @@ class NlRunnerTests(unittest.TestCase):
                 issue = fixture.database.page_issues("job-nl", limit=1)[0]
                 self.assertEqual(("nl_original_fingerprint_mismatch", 1, 1), (issue["code"], issue["blocking"], issue["retriable"]))
                 self.assertFalse(fixture.layout.annotation_path("sample", ".json").exists())
+            finally:
+                fixture.close()
+
+    def test_unordered_nl_replies_do_not_reorder_consecutive_failure_history(self):
+        class Reversed(FakeNlTransport):
+            def exchange(self, request):
+                reply = super().exchange(request)
+                if request.method == "process_batch":
+                    reply.payload["items"].reverse()
+                return reply
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=3)
+            try:
+                fixture.config.nl.update(apiEnabled=True, reuseOriginalNl=False, useImage=True, useFullJson=True,
+                                         systemPrompt="describe", apiPolicy={"maxHttpAttempts": 10})
+                fixture.refresh_config()
+                transport = Reversed(issue_code="nl_api_unavailable", issue_sample_ids={2, 3})
+                fixture.runner(transport, NlApiCredentials("https://example.test", "main", "secret")).run()
+                self.assertEqual(2, fixture.database.module_diagnostic_count("job-nl", "nl", "nl_consecutive_failures"))
+                self.assertEqual(3, fixture.database.module_diagnostic_count("job-nl", "nl", "nl_http_attempts"))
+                self.assertEqual(0, fixture.database.count_in_flight("job-nl"))
             finally:
                 fixture.close()
 
@@ -1205,6 +1358,66 @@ class NlRunnerTests(unittest.TestCase):
                 process_requests = [request.payload for request in transport.requests if request.method == "process_batch"]
                 self.assertEqual([3, 2], [request["httpAttemptAllowance"] for request in process_requests])
                 self.assertEqual([new], applied)
+            finally:
+                fixture.close()
+
+    def test_runtime_switch_uses_task_revision_across_unrelated_profile_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=4)
+            try:
+                fixture.config.nl.update({"apiEnabled": True, "reuseOriginalNl": False, "useImage": True, "useFullJson": True, "systemPrompt": "describe"})
+                fixture.refresh_config()
+                old = NlApiCredentials("https://old.example", "old", "old-key", revision=40, taskRevision=4)
+                new = NlApiCredentials("https://new.example", "new", "new-key", revision=2, taskRevision=5)
+                stale = NlApiCredentials("https://stale.example", "stale", "stale-key", revision=100, taskRevision=3)
+                transport = FakeNlTransport()
+                runner = fixture.runner(transport, old)
+                applied = []
+                runner.runtime_revision_provider = lambda: new if transport.process else stale
+                runner.runtime_revision_applied = applied.append
+                self.assertEqual("completed", runner.run())
+                self.assertEqual([new], applied)
+                self.assertEqual(["old", "new"], [r.payload["model"] for r in transport.requests if r.method == "hello"])
+            finally:
+                fixture.close()
+
+    def test_connection_only_change_preserves_preflight_candidate_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=4)
+            try:
+                fixture.config.nl.update({"apiEnabled": True, "reuseOriginalNl": False, "useImage": True, "useFullJson": True,
+                                          "systemPrompt": "describe", "apiPolicy": {"maxHttpAttempts": 3}})
+                fixture.refresh_config()
+                connection = NlApiCredentials("https://new.example", "new", "new-key", requestPolicy={"maxRequestsPerMinute": 8})
+                transport = FakeNlTransport()
+                runner = fixture.runner(transport, connection)
+                self.assertEqual("paused", runner.run())
+                self.assertEqual([3], [r.payload["httpAttemptAllowance"] for r in transport.requests if r.method == "process_batch"])
+                self.assertEqual(3, fixture.database.module_diagnostic_count("job-nl", "nl", "nl_http_attempts"))
+            finally:
+                fixture.close()
+
+    def test_failed_new_hello_keeps_the_confirmed_policy_for_the_next_allowance(self) -> None:
+        class RejectSecondProfile(FakeNlTransport):
+            def exchange(self, request):
+                if request.method == "hello" and request.payload["model"] == "unavailable":
+                    return self._response(request, "error", {})
+                return super().exchange(request)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = NlFixture(Path(temporary), baseline_nl="", sample_count=4)
+            try:
+                fixture.config.nl.update({"apiEnabled": True, "reuseOriginalNl": False, "useImage": True, "useFullJson": True, "systemPrompt": "describe"})
+                fixture.refresh_config()
+                old = NlApiCredentials("https://old.example", "old", "old-key", requestPolicy={"mainAttempts": 1})
+                new = NlApiCredentials("https://new.example", "unavailable", "new-key", revision=2, requestPolicy={"mainAttempts": 3})
+                transport = RejectSecondProfile()
+                runner = fixture.runner(transport, old)
+                runner.runtime_revision_provider = lambda: new if transport.process else None
+                runner.runtime_revision_applied = lambda _: self.fail("an unconfirmed switch was persisted")
+                self.assertEqual("completed", runner.run())
+                allowances = [r.payload["httpAttemptAllowance"] for r in transport.requests if r.method == "process_batch"]
+                self.assertEqual([3, 1], allowances)
             finally:
                 fixture.close()
 

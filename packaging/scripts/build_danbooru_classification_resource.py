@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "core" / "src"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "shared" / "anima_dictionary"))
 
 from anima_core.classify_resource import wiki_schema_fingerprint
 from anima_core.contracts import canonical_json

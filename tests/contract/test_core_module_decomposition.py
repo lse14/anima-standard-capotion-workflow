@@ -139,6 +139,7 @@ API_JOB_ROUTES = frozenset({
     ("POST", "/api/jobs/{job_id}/repair"),
     ("POST", "/api/jobs/{job_id}/recover"),
     ("GET", "/api/jobs/{job_id}/export/recommit"),
+    ("GET", "/api/jobs/{job_id}/unlabeled-retry-draft"),
     ("POST", "/api/jobs/{job_id}/export/recommit"),
     ("POST", "/api/jobs/{job_id}/cancel"),
     ("PUT", "/api/jobs/{job_id}/pin"),
@@ -213,6 +214,63 @@ def _router_routes(tree: ast.Module) -> set[tuple[str, str]]:
 
 
 class CoreModuleDecompositionTests(unittest.TestCase):
+    def test_frozen_job_readers_do_not_depend_on_workspace_preparation(self):
+        source = ROOT / "core/src/anima_core"
+        for name in ("pipeline", "pipeline_recovery", "repair"):
+            with self.subTest(module=name):
+                tree = ast.parse((source / f"{name}.py").read_text(encoding="utf-8"))
+                imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+                self.assertNotIn("job_preflight", imports)
+                self.assertIn("job_config", imports)
+        from anima_core import job_config, job_preflight
+        self.assertIs(job_config.config_from_dict, job_preflight.config_from_dict)
+        self.assertIs(job_config.JobPreflightError, job_preflight.JobPreflightError)
+        tree = ast.parse((source / "job_config.py").read_text(encoding="utf-8"))
+        self.assertEqual({"contracts"}, {node.module for node in ast.walk(tree)
+                                         if isinstance(node, ast.ImportFrom) and node.level})
+
+    def test_annotation_codec_is_independent_of_runners_and_feature_overlays(self):
+        from anima_core import annotation_json, classify_overlay
+        source = ROOT / "core/src/anima_core"
+        self.assertIs(annotation_json.serialize_annotation_json, classify_overlay.serialize_annotation_json)
+        self.assertIs(annotation_json.parse_annotation_json, classify_overlay.parse_annotation_json)
+        tree = ast.parse((source / "annotation_json.py").read_text(encoding="utf-8"))
+        self.assertFalse([node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level])
+        for name in ("count_review_overlay", "nl_overlay", "nl_runner", "nl_manual_review", "policy_runner",
+                     "replace_overlay", "replace_runner", "token_budget_overlay", "token_budget_review"):
+            with self.subTest(module=name):
+                tree = ast.parse((source / f"{name}.py").read_text(encoding="utf-8"))
+                imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+                self.assertNotIn("classify_overlay", imports)
+                self.assertIn("annotation_json", imports)
+
+    def test_review_and_snapshot_do_not_load_the_nl_runner_for_read_only_helpers(self):
+        source = ROOT / "core/src/anima_core"
+        for name in ("api_jobs", "token_budget_review", "nl_short_rewrite", "db_token_review"):
+            with self.subTest(module=name):
+                tree = ast.parse((source / f"{name}.py").read_text(encoding="utf-8"))
+                imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+                self.assertNotIn("nl_runner", imports)
+                if name in {"nl_short_rewrite", "db_token_review"}:
+                    self.assertTrue(imports.isdisjoint({"scheduler", "pipeline", "db"}))
+        from anima_core import db_nl_export, nl_runner, nl_short_rewrite
+        self.assertIs(db_nl_export.pending_api_decisions, nl_runner.pending_api_decisions)
+        self.assertIs(nl_short_rewrite.build_short_rewrite_item, nl_runner.build_short_rewrite_item)
+
+    def test_module_dispatch_is_explicit_and_rejects_unknown_modules_before_loading_a_job(self):
+        from anima_core import pipeline_dispatch
+        with self.assertRaisesRegex(PipelineError, "unknown module"):
+            pipeline_dispatch.PipelineDispatchMixin()._run_active_module(None, None, "job", "typo", {})
+        self.assertEqual(set(pipeline_dispatch._RUNTIMES) | {"count_review"}, set(pipeline_dispatch._RUNNERS))
+        self.assertEqual(9, len(set(pipeline_dispatch._RUNNERS.values())))
+
+    def test_generic_recovery_does_not_own_nl_output_rules(self):
+        from inspect import getsource
+        from anima_core.scheduler import BoundedScheduler
+        recovery = getsource(BoundedScheduler.recover)
+        self.assertNotIn("defer_missing_nl_response", recovery)
+        self.assertNotIn("moss_output", recovery)
+
     def test_stable_facades_expose_the_existing_public_types(self) -> None:
         self.assertEqual("anima_core.db", StateDatabase.__module__)
         self.assertEqual("anima_core.pipeline", PipelineService.__module__)

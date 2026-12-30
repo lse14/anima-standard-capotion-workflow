@@ -1,83 +1,25 @@
 from __future__ import annotations
 
 import json
-from io import BytesIO
-from math import ceil
-from pathlib import Path
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 
 import numpy as np
 import open_clip
 import torch
 import torch.nn.functional as functional
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
 from torch import Tensor, nn
 
+from .quality_images import JTP3_PATCH_SIZE, prepare_clip_image, prepare_jtp3_image
+
 
 JTP3_ARCHITECTURE = "naflexvit_so400m_patch16_siglip+rr_hydra"
 JTP3_CLASS_COUNT = 7_504
-JTP3_PATCH_SIZE = 16
 JTP3_PATCH_DIM = JTP3_PATCH_SIZE * JTP3_PATCH_SIZE * 3
-
-
-def _image_size_for_sequence(height: int, width: int, max_sequence: int = 1_024) -> tuple[int, int]:
-    if height <= 0 or width <= 0:
-        raise ValueError("image dimensions must be positive")
-    max_rows = max(height // JTP3_PATCH_SIZE, 1)
-    max_columns = max(width // JTP3_PATCH_SIZE, 1)
-    if max_rows * max_columns <= max_sequence:
-        return max_rows * JTP3_PATCH_SIZE, max_columns * JTP3_PATCH_SIZE
-
-    def grid(ratio: float) -> tuple[int, int]:
-        return (
-            min(int(ceil((height * ratio) / JTP3_PATCH_SIZE)), max_rows),
-            min(int(ceil((width * ratio) / JTP3_PATCH_SIZE)), max_columns),
-        )
-
-    lower = 1e-5
-    upper = 1.0
-    rows, columns = grid(lower)
-    if rows * columns > max_sequence:
-        raise ValueError("image aspect ratio cannot fit the JTP-3 sequence limit")
-    while upper - lower >= 1e-5:
-        midpoint = (lower + upper) / 2.0
-        candidate_rows, candidate_columns = grid(midpoint)
-        if candidate_rows * candidate_columns > max_sequence:
-            upper = midpoint
-        else:
-            lower = midpoint
-            rows, columns = candidate_rows, candidate_columns
-            if rows * columns == max_sequence:
-                break
-    return rows * JTP3_PATCH_SIZE, columns * JTP3_PATCH_SIZE
-
-
-def _prepare_jtp3_image(source: Image.Image) -> Image.Image:
-    image = ImageOps.exif_transpose(source)
-    image.load()
-    profile = image.info.get("icc_profile")
-    if profile:
-        try:
-            image = ImageCms.profileToProfile(
-                image,
-                ImageCms.ImageCmsProfile(BytesIO(profile)),
-                ImageCms.createProfile("sRGB"),
-                outputMode="RGBA" if image.has_transparency_data else "RGB",
-                renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
-            )
-        except (OSError, TypeError, ValueError):
-            pass
-    if image.has_transparency_data:
-        rgba = image.convert("RGBA")
-        image = Image.alpha_composite(Image.new("RGBA", rgba.size, (0, 0, 0, 255)), rgba).convert("RGB")
-    else:
-        image = image.convert("RGB")
-    target_height, target_width = _image_size_for_sequence(image.height, image.width)
-    if image.size != (target_width, target_height):
-        image = image.resize((target_width, target_height), Image.Resampling.LANCZOS, reducing_gap=3.0)
-    return image
 
 
 def _patchify(images: Sequence[Image.Image]) -> tuple[Tensor, Tensor, Tensor]:
@@ -85,7 +27,7 @@ def _patchify(images: Sequence[Image.Image]) -> tuple[Tensor, Tensor, Tensor]:
     coordinates = torch.zeros((len(images), 1_024, 2), dtype=torch.int32)
     valid = torch.zeros((len(images), 1_024), dtype=torch.bool)
     for index, source in enumerate(images):
-        image = _prepare_jtp3_image(source)
+        image = prepare_jtp3_image(source)
         pixels = np.asarray(image, dtype=np.uint8).copy()
         rows = image.height // JTP3_PATCH_SIZE
         columns = image.width // JTP3_PATCH_SIZE
@@ -193,11 +135,16 @@ class _HydraPool(nn.Module):
         key, value = key_value.permute(2, 0, 3, 1, 4).unbind(0)
         attended = functional.scaled_dot_product_attention(query, self.qk_norm(key), value, attn_mask=mask)
         attended = attended.transpose(1, 2).reshape(batch, -1, 2_048)
-        normalized = self.ff_norm(attended)
-        gate, values = self.ff_in(normalized).chunk(2, dim=-1)
-        attended = attended + self.ff_out(functional.silu(gate) * values)
+        attended = attended + self.ff_out(self._gated_features(attended))
         gate, values = self.out_proj(attended).unbind(-1)
         return functional.silu(gate) * values
+
+    def _gated_features(self, attended: Tensor) -> Tensor:
+        # Keep both matrix shapes and the contiguous product. Splitting the rows
+        # can change CUDA rounding. Reuse the gate only during inference and
+        # release both halves before the next projection allocates its output.
+        gate, values = self.ff_in(self.ff_norm(attended)).chunk(2, dim=-1)
+        return functional.silu(gate, inplace=torch.is_inference_mode_enabled()) * values
 
 
 class _Jtp3Model(nn.Module):
@@ -256,10 +203,13 @@ def _load_jtp3(path: Path, device: torch.device) -> _Jtp3Model:
         labels = str(metadata.get("classifier.labels", "")).splitlines()
         if len(labels) != JTP3_CLASS_COUNT:
             raise RuntimeError("policy JTP-3 label count is invalid")
-        state = {key: tensors.get_tensor(key).float() for key in tensors.keys()}
-    model = _Jtp3Model()
-    model.load_state_dict(state, strict=True)
-    return model.eval().requires_grad_(False).to(device=device, dtype=torch.float32)
+        # Validate every key and shape without allocating a second initialized
+        # FP32 copy of the complete model on the host.
+        with torch.device("meta"):
+            model = _Jtp3Model()
+        state = {key: tensors.get_tensor(key).to(device=device, dtype=torch.float32) for key in tensors.keys()}
+        model.load_state_dict(state, strict=True, assign=True)
+    return model.eval().requires_grad_(False)
 
 
 def _load_waifu(path: Path, device: torch.device) -> _WaifuV3Head:
@@ -289,28 +239,43 @@ class Lse14Scorer:
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA was requested for policy quality but is unavailable")
         self.device = torch.device("cuda" if device == "auto" and torch.cuda.is_available() else "cpu" if device == "auto" else device)
-        self.jtp3 = _load_jtp3(files["jtp3/jtp-3-hydra.safetensors"], self.device)
-        self.clip, _, self.clip_preprocess = open_clip.create_model_and_transforms(
+        # Load the checkpoint with the largest temporary host allocation first.
+        clip, _, self.clip_preprocess = open_clip.create_model_and_transforms(
             "ViT-L-14",
             pretrained=str(files["clip/ViT-L-14.pt"]),
             # The pinned OpenAI checkpoint is a TorchScript archive. The worker
             # verifies its SHA-256 before this trusted local load.
-            weights_only=False,
+            weights_only=False, device=self.device,
         )
-        self.clip = self.clip.eval().requires_grad_(False).to(self.device)
+        self.clip = clip.visual.eval().requires_grad_(False)
+        del clip
+        self.jtp3 = _load_jtp3(files["jtp3/jtp-3-hydra.safetensors"], self.device)
         self.waifu = _load_waifu(files["waifu/model.safetensors"], self.device)
         self.fusion = _load_fusion(files["fusion/5kdataset.safetensors"], self.device)
         self.load_count = 1
         self.device_name = str(self.device)
+        self._clip_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="quality-clip")
+                           if self.device.type == "cuda" else None)
+
+    @torch.inference_mode()
+    def _clip_input(self, images: Sequence[Image.Image]) -> Tensor:
+        return torch.stack([self.clip_preprocess(prepare_clip_image(image)) for image in images])
 
     @torch.inference_mode()
     def score(self, images: Sequence[Image.Image]) -> list[float]:
         if not images:
             return []
         patches, coordinates, valid = _patchify(images)
-        jtp_features = self.jtp3(patches.to(self.device), coordinates.to(self.device), valid.to(self.device)).float()
-        clip_input = torch.stack([self.clip_preprocess(image.convert("RGB")) for image in images]).to(self.device)
-        clip_features = functional.normalize(self.clip.encode_image(clip_input).float(), dim=-1)
+        # Patch extraction is done. Only the CPU transform now reads these borrowed images.
+        prepared = self._clip_pool.submit(self._clip_input, images) if self._clip_pool else None
+        try:
+            jtp_features = self.jtp3(patches.to(self.device), coordinates.to(self.device), valid.to(self.device)).float()
+        except BaseException:
+            if prepared is not None and not prepared.cancel():
+                wait([prepared])  # The caller closes every image when score() returns or fails.
+            raise
+        clip_input = prepared.result() if prepared is not None else self._clip_input(images)
+        clip_features = functional.normalize(self.clip(clip_input.to(self.device)).float(), dim=-1)
         waifu_score = self.waifu(clip_features).reshape(-1, 1)
         fused = torch.cat((jtp_features, clip_features, waifu_score), dim=-1)
         if fused.shape != (len(images), 8_273):

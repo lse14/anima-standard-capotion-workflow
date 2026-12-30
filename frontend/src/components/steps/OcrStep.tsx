@@ -126,7 +126,7 @@ export function OcrStep({
   };
 
   return <div className="option-stack ocr-step" data-config-surface="ocr">
-    <ToggleField id="ocr-enabled" label={copy.enableOcr} checked={draft.ocr.enabled} disabled={taskLocked} onChange={(enabled) => onOcrChange({ enabled })} copy={guidanceCopy} guidance={{ description: t("fieldHelp_enableOcr"), defaultValue: defaults.ocr.enabled ? t("fieldEnabled") : t("fieldDisabled") }} />
+    <ToggleField id="ocr-enabled" label={copy.enableOcr} checked={draft.ocr.enabled} disabled={taskLocked || (!resourceReady && !draft.ocr.enabled)} onChange={(enabled) => onOcrChange({ enabled })} copy={guidanceCopy} guidance={{ description: t("fieldHelp_enableOcr"), defaultValue: defaults.ocr.enabled ? t("fieldEnabled") : t("fieldDisabled") }} />
     <ModuleBatchField id="ocr-batch-size" label={t("batchSize")} value={batchSize} defaultValue={4} recommended={batchRecommended} recommendationReason={batchReason} minimum={1} maximum={1024} disabled={taskLocked || !draft.ocr.enabled} t={t} guidanceCopy={guidanceCopy} onChange={onBatchSizeChange} />
     <div className="form-grid">
       <FormField id="ocr-llm-confidence" label={copy.llmMinConfidence} copy={guidanceCopy} guidance={{ description: t("fieldHelp_ocrConfidence"), defaultValue: String(defaults.ocr.llmMinConfidence), range: "0-1, step 0.01" }}>

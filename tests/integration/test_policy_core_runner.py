@@ -34,6 +34,12 @@ def _business() -> dict[str, object]:
 
 class PolicyCoreRunnerIntegrationTests(unittest.TestCase):
     def test_embedded_policy_worker_writes_prepared_artifact_only_core_commits_overlay(self) -> None:
+        self._check_incremental_annotation(overwrite=True)
+
+    def test_policy_preserves_existing_json_without_explicit_overwrite(self) -> None:
+        self._check_incremental_annotation(overwrite=False)
+
+    def _check_incremental_annotation(self, *, overwrite: bool) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             dataset = root / "dataset"
@@ -45,6 +51,7 @@ class PolicyCoreRunnerIntegrationTests(unittest.TestCase):
             config.caption["enabled"] = config.classify["enabled"] = config.replace["enabled"] = config.nl["enabled"] = False
             assert config.countReview is not None
             config.countReview["enabled"] = False
+            config.classify["overwriteJson"] = overwrite
             config.dropout["enabled"] = True
             config.dropout["quality"]["enabled"] = False
             config.tokenBudget["enabled"] = False  # type: ignore[index]
@@ -66,6 +73,12 @@ class PolicyCoreRunnerIntegrationTests(unittest.TestCase):
                     status = PolicyRunner(database, scheduler, transport, WorkingAnnotationView(BaselineView(dataset), layout),
                         job_id=job_id, worker_instance_id="policy-integration", install_root=RESOURCE_ROOT).run()
                 self.assertEqual("completed", status)
+                self.assertEqual(int(overwrite), database.module_summary(job_id, "dropout")["completed"])
+                self.assertEqual(serialize_annotation_json(_business()), (artist / "image.json").read_bytes())
+                if not overwrite:
+                    self.assertFalse(layout.annotation_path(r"1_Artist\image", ".json").exists())
+                    self.assertTrue(database.page_samples(job_id, limit=1)[0]["incremental_preserve"])
+                    return
                 result = json.loads(layout.annotation_path(r"1_Artist\image", ".json").read_text(encoding="utf-8"))
                 self.assertEqual("@Artist", result["artist"])
                 self.assertEqual("solo", result["count"])

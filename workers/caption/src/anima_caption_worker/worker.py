@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .formatting import CaptionFormattingError, format_caption
@@ -9,6 +11,7 @@ from .image import (
     CaptionSourceFingerprintError,
     load_image_rgb,
     validate_dataset_root,
+    verify_current_source,
 )
 from .model import (
     CaptionInferenceError,
@@ -124,13 +127,16 @@ class CaptionWorker:
             result["repairStartModule"] = "caption"
         return result
 
-    def process(self, value: object) -> dict[str, object]:
+    def _prepare(self, value: object) -> tuple[dict[str, object], object | None]:
         if self.hello is None or self.model is None or self.dataset_root is None or self.thresholds is None:
             raise CaptionWorkerInitializationError("caption_protocol_violation", "caption worker is not initialized")
         item = validate_work_item(value)
         try:
             image = load_image_rgb(self.dataset_root, item)
-            tensor = self.model.preprocess(image)
+            try:
+                tensor = self.model.preprocess(image)
+            finally:
+                image.close()
         except CaptionSourceFingerprintError:
             raise
         except CaptionImageDecodeError as exc:
@@ -139,9 +145,17 @@ class CaptionWorker:
                 "caption_image_decode_failed",
                 f"Image decode failed: {exc}",
                 retriable=True,
-            )
+            ), None
+        return item, tensor
+
+    def _predict(self, item: dict[str, object], tensor: object | None) -> dict[str, object]:
+        if tensor is None:
+            return item  # Item-local decode issue, already formatted.
+        assert self.hello is not None and self.model is not None and self.thresholds is not None
+        assert self.dataset_root is not None
         try:
             predictions = self.model.predict(tensor, self.thresholds)
+            verify_current_source(self.dataset_root, item)
         except CaptionInferenceError as exc:
             return self._issue(
                 item,
@@ -181,6 +195,21 @@ class CaptionWorker:
             "modelSessionLoads": self.model.session_loads,
         }
 
+    def process(self, value: object) -> dict[str, object]:
+        return self._predict(*self._prepare(value))
+
+    def iter_batch(self, items: list[dict[str, object]]) -> Iterator[dict[str, object]]:
+        """One CPU tensor ahead. The model session and the bounded reply stay on the caller."""
+        if len(items) < 2:
+            yield from map(self.process, items)
+            return
+        current = self._prepare(items[0])
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="caption-read") as reader:
+            for item in items[1:]:
+                ahead = reader.submit(self._prepare, item)
+                yield self._predict(*current)
+                current = ahead.result()
+        yield self._predict(*current)
+
     def process_batch(self, items: list[dict[str, object]]) -> list[dict[str, object]]:
-        """Keep item-local failures in their own outcomes while reusing this session."""
-        return [self.process(item) for item in items]
+        return list(self.iter_batch(items))

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import threading
 import sys
 import tempfile
 import unittest
@@ -399,6 +401,52 @@ class CaptionProcessingTests(unittest.TestCase):
         np.testing.assert_allclose([255.0, 255.0, 255.0], wd_tensor[0, 0, 0], atol=1e-6)
         np.testing.assert_allclose([0.0, 0.0, 255.0], wd_tensor[0, 224, 224], atol=1e-6)
 
+    def test_large_wd_padding_is_bounded_and_pixel_identical_in_both_orientations(self):
+        import numpy as np
+        from PIL import Image
+
+        create = Image.new
+        def bounded(mode, size, *args, **kwargs):
+            self.assertLessEqual(size[0] * size[1], 4_194_304)
+            return create(mode, size, *args, **kwargs)
+
+        random = np.random.default_rng(42)
+        for width, height in ((3201, 139), (137, 3200), (2601, 1801), (1801, 2601)):
+            with self.subTest(size=(width, height)):
+                image = Image.fromarray(random.integers(0, 256, (height, width, 3), dtype=np.uint8))
+                side = max(width, height)
+                with create("RGB", (side, side), "white") as old:
+                    old.paste(image, ((side - width) // 2, (side - height) // 2))
+                    expected = np.asarray(old.resize((448, 448), Image.Resampling.BICUBIC))[:, :, ::-1]
+                with mock.patch.object(Image, "new", bounded):
+                    actual = wd_image_to_tensor(image)
+                np.testing.assert_array_equal(expected, actual[0])
+        with mock.patch.object(Image, "new", bounded):
+            for size in ((1, 500_000), (500_000, 1)):
+                with self.assertRaises(CaptionImageDecodeError):
+                    wd_image_to_tensor(create("RGB", size))
+
+    def test_opaque_rgb_decode_and_unpadded_resize_avoid_extra_full_image_canvases(self):
+        from PIL import Image, ImageOps
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            photo = root / "opaque.png"
+            exif = Image.Exif()
+            exif[274] = 6
+            Image.linear_gradient("L").resize((735, 907)).convert("RGB").save(photo, exif=exif)
+            with Image.open(photo) as source:
+                expected = ImageOps.exif_transpose(source).resize((448, 448), Image.Resampling.BICUBIC)
+            with mock.patch.object(Image, "new", side_effect=AssertionError("extra canvas")):
+                with load_image_rgb(root, _work_item(photo, "png")) as image:
+                    self.assertEqual((907, 735), image.size)
+                    self.assertEqual(expected.tobytes(), resize_for_model(image).tobytes())
+
+            keyed = root / "keyed.png"
+            Image.new("RGB", (7, 5), (10, 20, 30)).save(keyed, transparency=(10, 20, 30))
+            with load_image_rgb(root, _work_item(keyed, "png")) as image:
+                self.assertEqual((255, 255, 255), image.getpixel((0, 0)))
+
     def test_inference_is_inclusive_score_sorted_and_index_stable(self) -> None:
         import numpy as np
 
@@ -717,6 +765,67 @@ class CaptionProcessingTests(unittest.TestCase):
             changed["imageMtimeNs"] = int(changed["imageMtimeNs"]) + 1
             with self.assertRaises(CaptionSourceFingerprintError):
                 worker.process(changed)
+
+    def test_stdio_prepares_one_ahead_and_only_runs_inference_on_the_owner(self):
+        from PIL import Image
+        from anima_caption_worker import entry
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model = _WorkerModel((CaptionPrediction("cat", 0.91, "general", 0),))
+            worker = _ready_worker(root, model)
+            worker.hello.update(jobId="job", configHash="a" * 64)
+            inputs = []
+            for n in (1, 2, 3):
+                path = root / f"img{n}.png"
+                Image.new("RGB", (9, 5), (n, 0, 0)).save(path)
+                inputs.append(dict(_work_item(path, "png"), sampleId=n, leaseId=f"lease-{n}"))
+            base = dict(protocolVersion="1.0", kind="request", runtimeId="caption-e621", owner="caption",
+                        jobId="job", configHash="a" * 64)
+            messages = [
+                dict(base, method="hello", payload=worker.hello, messageId="init"),
+                dict(base, method="process_batch", messageId="work",
+                     payload=dict(schemaVersion=1, payloadType="caption_process_request", items=inputs)),
+            ]
+            stdin = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+            stdout = io.BytesIO()
+            ready = threading.Event()
+            prepared, calls = [], []
+            owner = threading.get_ident()
+            def prepare(image):
+                value = image.getpixel((0, 0))[0]
+                prepared.append(value)
+                if value == 2:
+                    ready.set()
+                return value
+            def predict(value, thresholds):
+                if value == 1:
+                    self.assertTrue(ready.wait(2))
+                    self.assertEqual([1, 2], prepared)
+                calls.append((threading.get_ident(), value))
+                return model.predictions
+            model.preprocess = prepare
+            model.predict = predict
+            with mock.patch.object(entry, "CaptionWorker", return_value=worker), \
+                 mock.patch.object(worker, "initialize", return_value={}), \
+                 mock.patch.object(sys, "stdin", SimpleNamespace(buffer=stdin)), \
+                 mock.patch.object(sys, "stdout", SimpleNamespace(buffer=stdout)):
+                self.assertEqual(0, entry.main())
+            outcomes = json.loads(stdout.getvalue().splitlines()[1])["payload"]["outcomes"]
+            self.assertEqual([(owner, i) for i in (1, 2, 3)], calls)
+            self.assertEqual([1, 2, 3], [value["sampleId"] for value in outcomes])
+
+    def test_worker_rejects_a_source_replaced_after_preparation(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "original.png"
+            Image.new("RGB", (8, 8), "blue").save(path)
+            model = _WorkerModel((CaptionPrediction("cat", 0.91, "general", 0),))
+            model.preprocess = lambda image: path.write_bytes(b"replaced")
+            worker = _ready_worker(root, model)
+            with self.assertRaises(CaptionSourceFingerprintError):
+                worker.process(_work_item(path, "png"))
 
     def test_worker_process_batch_keeps_individual_decode_failures_isolated(self) -> None:
         from PIL import Image

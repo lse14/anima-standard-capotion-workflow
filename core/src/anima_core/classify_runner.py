@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol
 
+from .annotation_publication import publish_annotations
 from .classify_overlay import (
     ClassifyJsonError,
     ClassifyOverlayWriter,
@@ -41,8 +42,8 @@ from .contracts import (
 from .db import StateDatabase
 from .overlay import WorkingAnnotationView
 from .raw_e621 import RawE621Annotation, RawE621JsonError
-from .scheduler import BoundedScheduler, SchedulerError
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
+from .worker_protocol import MAX_FRAME_BYTES, ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 CLASSIFY_RUNTIME_ID = "classify-e621"
@@ -117,6 +118,7 @@ class ClassifyRunner:
         self.progress_consumer = progress_consumer
         self.raw_e621_reader = raw_e621_reader
         self.clock = clock
+        self._last_running_progress: float | None = None
         self.message_id_factory = message_id_factory or (lambda: f"classify-{uuid.uuid4().hex}")
         self.max_resident_leases = 0
         self.hello_requests = 0
@@ -314,9 +316,15 @@ class ClassifyRunner:
             raise ClassifyJsonError("caption TXT is not strict UTF-8") from exc
 
     def _publish(self, status: str, attempt: int = 0) -> None:
+        now = self.clock()
+        if status == "running":
+            if self._last_running_progress is not None and now - self._last_running_progress < 0.25:
+                return
+            self._last_running_progress = now
         summary = self.database.module_summary(self.job_id, "classify")
         settled = int(summary["completed"] + summary["failed"] + summary["skipped"])
-        event = ProgressEvent(self.job_id, int(self.database.get_job(self.job_id)["last_event_id"]) + 1, "classify", status, settled, int(summary["total"]), str(self.database.get_job(self.job_id)["config_hash"]), attempt)
+        job = self.database.get_job(self.job_id)
+        event = ProgressEvent(self.job_id, int(job["last_event_id"]) + 1, "classify", status, settled, int(summary["total"]), str(job["config_hash"]), attempt)
         self.database.append_event(event)
         if self.progress_consumer is not None:
             self.progress_consumer(event)
@@ -324,6 +332,34 @@ class ClassifyRunner:
     def _report(self, status: str) -> ClassifyRunReport:
         summary = self.database.module_summary(self.job_id, "classify")
         return ClassifyRunReport(status, int(summary["total"]), int(summary["completed"]), int(summary["failed"]), int(summary["skipped"]), int(summary["issue_count"]), self.max_resident_leases, self.hello_requests, self.process_requests)
+
+    def _inputs(self, active: list[WorkLease], input_txt_mode: str | None):
+        next_heartbeat = self.clock() + self.scheduler.lease_seconds / 3
+        for lease in active[:]:
+            if self.database.get_job(self.job_id)["status"] in QUEUE_STOP_STATUSES:
+                return
+            if self.clock() >= next_heartbeat:
+                self.scheduler.heartbeat(self.job_id, self.worker_instance_id, [str(x.leaseId) for x in active])
+                next_heartbeat = self.clock() + self.scheduler.lease_seconds / 3
+            row = self.database.get_leased_sample(
+                self.job_id, "classify", lease.sampleId, lease_id=str(lease.leaseId),
+                worker_instance_id=self.worker_instance_id,
+            )
+            try:
+                item, existing, raw_e621, nl_override = self._item(lease, row, input_txt_mode)
+                size = encoded_item_bytes(item.to_dict())
+                if size > MAX_FRAME_BYTES - 1024:
+                    raise ClassifyJsonError("classification input exceeds the worker frame limit")
+                # The baseline is needed until the worker returns, even though
+                # the worker itself only receives the text and count.
+                if existing:
+                    size += encoded_item_bytes(existing)
+            except (ClassifyJsonError, ClassifyProtocolError, RawE621JsonError) as exc:
+                self._issue(lease, row, "classify_input_invalid", str(exc), retriable=False)
+                active.remove(lease)
+                self._publish("running", lease.attempt)
+                continue
+            yield size, (lease, row, item, existing, raw_e621, nl_override)
 
     def run(self) -> ClassifyRunReport:
         if self._started:
@@ -336,53 +372,24 @@ class ClassifyRunner:
             self._publish("running")
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return self._report(str(job["status"]))
                 if job["status"] != "running" or job["current_module_id"] != "classify":
                     raise self._fatal("classify_protocol_violation", "classify job state changed")
                 active = self.scheduler.claim_batch(self.job_id, "classify", self.worker_instance_id, hello.configHash)
                 self.max_resident_leases = max(self.max_resident_leases, len(active))
                 if not active:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return self._report(stopped)
                     if self.database.count_module_unsettled(self.job_id, "classify"):
                         raise self._fatal("classify_protocol_violation", "classify scheduler has no claimable lease")
                     summary = self.database.module_summary(self.job_id, "classify")
                     status = self.scheduler.finish_module(self.job_id, "classify", with_issues=int(summary["issue_count"]) > 0)
                     self._publish(status)
                     return self._report(status)
-                pending: list[
-                    tuple[
-                        WorkLease,
-                        object,
-                        ClassifyWorkItemV1,
-                        dict[str, object] | None,
-                        RawE621Annotation | None,
-                        str | None,
-                    ]
-                ] = []
-                for lease in active[:]:
+                for pending in sized_batches(self._inputs(active, input_txt_mode)):
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
-                        for pending in active:
-                            self.scheduler.release_unstarted(pending)
-                        active = []
-                        return self._report(str(job["status"]))
-                    self.scheduler.heartbeat(
-                        self.job_id,
-                        self.worker_instance_id,
-                        [str(pending.leaseId) for pending in active if pending.leaseId],
-                    )
-                    row = self.database.get_leased_sample(self.job_id, "classify", lease.sampleId, lease_id=str(lease.leaseId), worker_instance_id=self.worker_instance_id)
-                    try:
-                        item, existing, raw_e621, nl_override = self._item(lease, row, input_txt_mode)
-                    except (ClassifyJsonError, ClassifyProtocolError, RawE621JsonError) as exc:
-                        self._issue(lease, row, "classify_input_invalid", str(exc), retriable=False)
-                        active.remove(lease)
-                        self._publish("running", lease.attempt)
-                        continue
-                    pending.append((lease, row, item, existing, raw_e621, nl_override))
-                if pending:
-                    job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         for lease in active:
                             self.scheduler.release_unstarted(lease)
                         active = []
@@ -392,6 +399,7 @@ class ClassifyRunner:
                     if not initialized:
                         self._initialize(hello)
                         initialized = True
+                    self.scheduler.heartbeat(self.job_id, self.worker_instance_id, [str(x.leaseId) for x in active])
                     self.process_requests += 1
                     try:
                         request = ClassifyProcessRequestV1(tuple(item for _, _, item, _, _, _ in pending))
@@ -401,31 +409,31 @@ class ClassifyRunner:
                         outcomes = validate_outcomes_for_items(result.outcomes, request.items)
                     except ClassifyProtocolError as exc:
                         raise self._fatal("classify_protocol_violation", str(exc)) from exc
+                    writes = []
+                    successful = []
                     for (lease, row, item, existing, raw_e621, nl_override), outcome in zip(
                         pending, outcomes, strict=True
                     ):
                         if isinstance(outcome, ClassifyIssueResultV1):
                             self._issue(lease, row, outcome.code, outcome.message, retriable=outcome.retriable)
+                            active.remove(lease)
                         else:
-                            try:
-                                self.overlay_writer.write(
-                                    item,
-                                    serialize_annotation_json(compose_classify_json(
-                                        existing,
-                                        outcome,
-                                        overwrite_mode=overwrite_mode,
-                                        overwrite_json=overwrite_json,
-                                        raw_e621=raw_e621,
-                                        nl_override=nl_override,
-                                    )),
-                                    count_decision=outcome.countDecision.to_dict(),
-                                )
-                                self.scheduler.complete(lease)
-                            except Exception as exc:
-                                raise self._fatal("classify_result_persistence_failed", "classify overlay persistence failed") from exc
-                            self._record_count_diagnostics(outcome)
-                        active.remove(lease)
-                        self._publish("running", lease.attempt)
+                            data = serialize_annotation_json(compose_classify_json(
+                                existing, outcome, overwrite_mode=overwrite_mode, overwrite_json=overwrite_json,
+                                raw_e621=raw_e621, nl_override=nl_override,
+                            ))
+                            writes.append(self.overlay_writer.plan_write(
+                                lease, item, data, outcome.countDecision.to_dict(),
+                            ))
+                            successful.append(outcome)
+                    publish_annotations(self.scheduler, self.overlay_writer.layout, writes, settled=active.remove)
+                    for outcome in successful:
+                        self._record_count_diagnostics(outcome)
+                    self._publish("running", pending[-1][0].attempt)
+                # A pause may arrive before the first valid item is yielded.
+                for lease in active:
+                    self.scheduler.release_unstarted(lease)
+                active = []
         except ClassifyRunnerFatalError:
             for lease in active:
                 self.scheduler.release_unstarted(lease)

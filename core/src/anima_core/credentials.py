@@ -6,6 +6,9 @@ import re
 from ctypes import wintypes
 from pathlib import Path
 
+from .local_settings import publish_settings
+from .path_safety import PathSafetyError, safe_relative_path
+
 
 REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -34,7 +37,10 @@ class DpapiCredentialStore:
     def _name(reference: str) -> str:
         if not REFERENCE.fullmatch(reference):
             raise CredentialStoreError("credential reference is invalid")
-        return reference + ".dpapi"
+        try:
+            return safe_relative_path(reference + ".dpapi")
+        except PathSafetyError as exc:
+            raise CredentialStoreError("credential reference is invalid") from exc
 
     @staticmethod
     def _crypt(protect: bool, payload: bytes) -> bytes:
@@ -58,11 +64,8 @@ class DpapiCredentialStore:
     def save(self, reference: str, secret: str) -> None:
         if not isinstance(secret, str) or not secret or "\x00" in secret or len(secret.encode("utf-8")) > 16_384:
             raise CredentialStoreError("credential value is invalid")
-        self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / self._name(reference)
-        temporary = target.with_suffix(".tmp")
-        temporary.write_bytes(self._crypt(True, secret.encode("utf-8")))
-        os.replace(temporary, target)
+        publish_settings(target, self._crypt(True, secret.encode("utf-8")))
 
     def load(self, reference: str) -> str:
         target = self.root / self._name(reference)

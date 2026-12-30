@@ -30,6 +30,7 @@ export type NlStepProps = {
   profileSavePending: boolean;
   credentialDeletePending: boolean;
   runtimeEditable: boolean;
+  runtimeBlocked: boolean;
   runtimeTaskRevision: number;
   runtimePending: boolean;
   diagnosticResetToken: number;
@@ -63,14 +64,14 @@ function distributionError(distribution: Draft["nl"]["lengthDistribution"]): boo
 }
 
 export function NlStep({
-  draft, defaults, taskLocked, attemptBudget, profile, profiles, defaultProfileId, secret, profileSavePending, credentialDeletePending, runtimeEditable, runtimeTaskRevision, runtimePending, t,
+  draft, defaults, taskLocked, attemptBudget, profile, profiles, defaultProfileId, secret, profileSavePending, credentialDeletePending, runtimeEditable, runtimeBlocked, runtimeTaskRevision, runtimePending, t,
   onNlChange, onApiPolicyChange, onRequestsPerMinuteChange,
   onUnlimitedRpmChange, onAttemptBudgetChange, onProfileSelect, onProfileChange, onSecretChange, onSaveProfile, onApplyRuntime, onSetDefault, onCopyProfile, onDeleteProfile, onClearSecret, guidanceCopy, profileHelp, diagnosticResetToken,
   batchSize, batchRecommended, batchReason, onBatchSizeChange,
 }: NlStepProps) {
-  const apiDisabled = !draft.nl.enabled || !draft.nl.apiEnabled;
-  const apiControlsDisabled = apiDisabled || (taskLocked && !runtimeEditable);
-  const apiCollapsed = !draft.nl.enabled || !draft.nl.apiEnabled;
+  const apiDisabled = !runtimeEditable && (!draft.nl.enabled || !draft.nl.apiEnabled);
+  const apiControlsDisabled = apiDisabled || (taskLocked && !runtimeEditable) || runtimeBlocked || profileSavePending;
+  const apiCollapsed = apiDisabled;
   const unlimitedRpm = draft.nl.apiPolicy.maxRequestsPerMinute === "unlimited";
   const invalidDistribution = distributionError(draft.nl.lengthDistribution);
   const mossMode = draft.nl.promptVersion === "nl-default-prompt-moss-v1" || draft.nl.captionPreset.startsWith("moss-");
@@ -82,6 +83,7 @@ export function NlStep({
   useEffect(() => {
     setKeyVisible(false);
   }, [diagnosticResetToken, profile.endpoint, profile.profileId]);
+  const savedProfile = profiles.some(item => item.profileId === profile.profileId);
   const profileOptions = profiles.filter((item) => item.profileId !== profile.profileId);
 
   return <div className="nl-step settings-section" data-config-surface="nl">
@@ -147,7 +149,7 @@ export function NlStep({
           <div className="form-grid">
             <FormField label={t("profileId")} id="nl-profile-select" copy={guidanceCopy} guidance={{ description: t("fieldHelp_profileId") }}>
               <select id="nl-profile-select" disabled={apiControlsDisabled || profileSavePending} value={profile.profileId} onChange={(event) => onProfileSelect(event.target.value)}>
-                <option value={profile.profileId}>{profile.profileId}</option>
+                <option value={profile.profileId}>{profile.profileId || t("selectTaskProfile")}</option>
                 {profileOptions.map((item) => <option key={item.profileId} value={item.profileId}>{item.profileId}</option>)}
               </select>
             </FormField>
@@ -182,8 +184,8 @@ export function NlStep({
                 </div>
               </FormField>
             </div>
-            <div className="step-actions"><button disabled={apiControlsDisabled || profileSavePending} aria-busy={profileSavePending} type="button" onClick={runtimeEditable ? onApplyRuntime : onSaveProfile}>{t(runtimeEditable ? "applyRuntimeApi" : "saveProfile")}</button><button className="secondary" disabled={taskLocked || profileSavePending || profile.profileId === defaultProfileId} type="button" onClick={onSetDefault}>{t("setDefaultProfile")}</button><button className="secondary" disabled={taskLocked || profileSavePending} type="button" onClick={onCopyProfile}>{t("copyProfile")}</button><button className="danger-action" disabled={taskLocked || profileSavePending || profile.profileId === defaultProfileId || profiles.length <= 1} type="button" onClick={onDeleteProfile}>{t("deleteProfile")}</button><button className="secondary" disabled={taskLocked || credentialDeletePending || (!profile.hasCredential && !profile.apiCredentialRef)} aria-busy={credentialDeletePending} type="button" onClick={onClearSecret}>{t("clearKey")}</button></div>
-            {runtimeEditable && <p className="hint" role="status">{runtimePending ? t("runtimeApiPending", { revision: runtimeTaskRevision + 1 }) : t("runtimeApiHint", { revision: runtimeTaskRevision })}</p>}
+            <div className="step-actions"><button disabled={apiControlsDisabled || !profile.profileId} aria-busy={profileSavePending} type="button" onClick={runtimeEditable ? onApplyRuntime : onSaveProfile}>{t(runtimeEditable ? "applyRuntimeApi" : "saveProfile")}</button><button className="secondary" disabled={taskLocked || profileSavePending || !savedProfile || profile.profileId === defaultProfileId} type="button" onClick={onSetDefault}>{t("setDefaultProfile")}</button><button className="secondary" disabled={taskLocked || profileSavePending || !savedProfile} type="button" onClick={onCopyProfile}>{t("copyProfile")}</button><button className="danger-action" disabled={taskLocked || profileSavePending || !savedProfile || profile.profileId === defaultProfileId || profiles.length <= 1} type="button" onClick={onDeleteProfile}>{t("deleteProfile")}</button><button className="secondary" disabled={taskLocked || profileSavePending || !profile.hasCredential} aria-busy={credentialDeletePending} type="button" onClick={onClearSecret}>{t("clearKey")}</button></div>
+            {runtimeEditable && <p className="hint" role="status">{runtimePending ? t("runtimeApiPending", { revision: runtimeTaskRevision }) : t("runtimeApiHint", { revision: runtimeTaskRevision })}</p>}
 
             <div className="form-grid nl-request-limits">
               <FormField label={t("requestsPerMinute")} id="nl-rpm" copy={guidanceCopy} guidance={{ description: t("fieldHelp_requestsPerMinute"), defaultValue: String(defaults.nl.apiPolicy.maxRequestsPerMinute === "unlimited" ? 60 : defaults.nl.apiPolicy.maxRequestsPerMinute), range: "1-100000" }}>

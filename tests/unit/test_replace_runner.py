@@ -173,6 +173,28 @@ class ReplaceRunnerFixture:
 
 
 class ReplaceRunnerTests(unittest.TestCase):
+    def test_large_projections_are_split_and_an_incomplete_one_does_not_fail_its_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = ReplaceRunnerFixture(Path(temporary), 4)
+            try:
+                f.config.moduleBatchSize["replace"] = 4
+                f.database.connection.execute(
+                    "UPDATE jobs SET config_json=?,config_hash=?",
+                    (json.dumps(f.config.to_dict()), f.config.config_hash),
+                )
+                for i in range(1, 4):
+                    (f.dataset / f"sample-{i:04d}.json").write_text(json.dumps(_projection("x" * 400_000)), encoding="utf-8")
+                (f.dataset / "sample-0004.json").write_bytes(b'{"tags":["x"]}')
+                transport = BatchReplaceTransport()
+                self.assertEqual("completed_with_issues", f.runner(transport).run())
+                self.assertEqual([2, 1], transport.batch_sizes)
+                self.assertEqual(["completed", "failed", "completed", "failed"], [
+                    f.database.get_sample_state("job-replace-runner", i)["status"] for i in range(1, 5)
+                ])
+                self.assertEqual(0, f.database.count_in_flight("job-replace-runner"))
+            finally:
+                f.close()
+
     def test_v10_runner_sends_one_batch_and_settles_shuffled_item_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             fixture = ReplaceRunnerFixture(Path(temporary), 3)

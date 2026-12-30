@@ -1,4 +1,4 @@
-import { expect, holdRoute, mutationsFor, openApp, test } from "./mockApi";
+import { expect, failRoute, holdRoute, mutationsFor, openApp, test } from "./mockApi";
 
 async function openNl(page: Parameters<typeof openApp>[0]) {
   await openApp(page, { language: "en" });
@@ -145,11 +145,110 @@ test.describe("NL API tools", () => {
 
     await expect.poll(() => mutationsFor(api, "PUT", "/api/nl/profiles/default").length).toBe(1);
     const profileBody = mutationsFor(api, "PUT", "/api/nl/profiles/default")[0].body as Record<string, unknown>;
-    expect(profileBody).toMatchObject({ endpoint: "http://provider.example/v1", model: "provider-model-2", backupModel: "provider-model-1", apiCredentialRef: "nl-profile-default" });
+    expect(profileBody).toMatchObject({ endpoint: "http://provider.example/v1", model: "provider-model-2", backupModel: "provider-model-1", credentialRef: expect.stringMatching(/^nl-profile-[0-9a-f-]{36}$/) });
+    expect(profileBody).not.toHaveProperty("apiCredentialRef");
     expect(profileBody).not.toHaveProperty("apiKey");
-    await expect.poll(() => mutationsFor(api, "PUT", "/api/nl/credentials/nl-profile-default").length).toBe(1);
+    await expect.poll(() => mutationsFor(api, "PUT", "/api/nl/credentials/" + profileBody.credentialRef).length).toBe(1);
     await expect(page.getByLabel("API key", { exact: true })).toHaveAttribute("type", "password");
     await expect(page.getByLabel("API key", { exact: true })).toHaveValue("");
+  });
+
+  test("a first profile uses a generated credential reference even with a blank profile list", async ({ page, api }) => {
+    api.profiles = [];
+    await openNl(page);
+    await page.getByLabel("Endpoint URL", { exact: true }).fill("https://provider.example/v1");
+    await page.getByLabel("Manual primary model", { exact: true }).fill("provider-model");
+    await page.getByRole("button", { name: "Save profile", exact: true }).click();
+    const saved = () => mutationsFor(api, "PUT", "/api/nl/profiles/default");
+    await expect.poll(() => saved().length).toBe(1);
+    expect(saved()[0].body).toMatchObject({ credentialRef: expect.stringMatching(/^nl-profile-[0-9a-f-]{36}$/), revision: 0 });
+  });
+
+  test("saving a copied profile stages a fresh credential without modifying its source", async ({ page, api }) => {
+    api.profiles[0].hasCredential = true;
+    await openNl(page);
+    page.once("dialog", dialog => dialog.accept("another"));
+    await page.getByRole("button", { name: "Copy profile" }).click();
+    await expect(page.locator("#nl-profile-select")).toHaveValue("another");
+    await page.locator("#nl-api-key").fill("copy-secret");
+    await page.getByRole("button", { name: "Save profile" }).click();
+    await expect(page.locator("#nl-api-key")).toHaveValue("");
+    const [copy, key, saved] = api.mutations;
+    expect(copy.path).toBe("/api/nl/profiles/default/copy");
+    expect(key.path).toMatch(/^\/api\/nl\/credentials\/nl-profile-[0-9a-f-]{36}$/);
+    expect(saved).toMatchObject({ method: "PUT", path: "/api/nl/profiles/another",
+      body: { credentialRef: key.path.split("/").at(-1), revision: 1 } });
+    expect(redactedMutationText(api)).not.toContain("copy-secret");
+    expect(api.profiles.find(item => item.profileId === "default")?.apiCredentialRef).toBe("anima-test");
+  });
+
+  test("a rejected profile save removes only the staged credential", async ({ page, api }) => {
+    failRoute(api, "PUT /api/nl/profiles/default", "profile_revision_conflict", 409);
+    await openNl(page);
+    await page.locator("#nl-api-key").fill("staged-key");
+    const save = page.getByRole("button", { name: "Save profile" });
+    await save.click();
+    await expect.poll(() => mutationsFor(api, "PUT", "/api/nl/profiles/default").length).toBe(1);
+    await expect(save).toBeEnabled();
+    expect(api.mutations).toHaveLength(3);
+    const [key, profile, cleanup] = api.mutations;
+    expect(key.path).toMatch(/^\/api\/nl\/credentials\/nl-profile-/);
+    expect(profile.body).toMatchObject({ credentialRef: key.path.split("/").at(-1) });
+    expect(cleanup).toMatchObject({ method: "DELETE", path: key.path });
+    expect(api.profiles[0].apiCredentialRef).toBe("anima-test");
+    await expect(page.getByText(/profile changed in another window/i)).toBeVisible();
+  });
+
+  test("unconfirmed profile publication never deletes a possibly active credential", async ({ page, api }) => {
+    failRoute(api, "PUT /api/nl/profiles/default", "profile_save_unknown", 503);
+    await openNl(page);
+    await page.locator("#nl-api-key").fill("retry-key");
+    const save = page.getByRole("button", { name: "Save profile" });
+    await save.click();
+    await expect.poll(() => mutationsFor(api, "PUT", "/api/nl/profiles/default").length).toBe(1);
+    await expect(save).toBeEnabled();
+    expect(api.mutations).toHaveLength(2);
+    expect(api.mutations[0].path).toMatch(/^\/api\/nl\/credentials\/nl-profile-/);
+    expect(api.mutations[1].method).toBe("PUT");
+  });
+
+  test("a failed credential write leaves profile fields and revision untouched", async ({ page, api }) => {
+    await openNl(page);
+    api.expectedConsoleErrorPatterns.push(/^Failed to load resource: the server responded with a status of 400/);
+    await page.route("**/api/nl/credentials/*", route => route.fulfill({ status: 400, json: { detail: "credential rejected" } }));
+    await page.locator("#nl-api-key").fill("invalid-key");
+    await page.getByLabel("Endpoint URL", { exact: true }).fill("https://new.example.test/v1");
+    await page.getByRole("button", { name: "Save profile" }).click();
+    await expect(page.getByText("credential rejected", { exact: true })).toBeVisible();
+    expect(mutationsFor(api, "PUT", "/api/nl/profiles/default")).toHaveLength(0);
+    expect(api.profiles[0].endpoint).not.toContain("new.example.test");
+  });
+
+  test("copy profile rejects duplicate or malformed names before sending a request", async ({ page, api }) => {
+    await openNl(page);
+    for (const [id, message] of [["default", /profile ID already exists/i], ["a/b", /profile ID must/i]] as const) {
+      page.once("dialog", dialog => dialog.accept(id));
+      await page.getByRole("button", { name: "Copy profile" }).click();
+      await expect(page.getByText(message)).toBeVisible({ timeout: 2500 });
+    }
+    expect(api.mutations).toHaveLength(0);
+  });
+
+  test("clearing a shared credential identifies affected profiles and requires confirmation", async ({ page, api }) => {
+    api.profiles[0].hasCredential = true;
+    api.profiles.push({ ...api.profiles[0], profileId: "shared" });
+    await openNl(page);
+    const clear = page.getByRole("button", { name: "Clear key" });
+    let warning = "";
+    page.once("dialog", dialog => { warning = dialog.message(); return dialog.dismiss(); });
+    await clear.click();
+    expect(warning).toContain("shared");
+    expect(warning).toContain("task");
+    expect(api.mutations).toHaveLength(0);
+    page.once("dialog", dialog => dialog.accept());
+    await clear.click();
+    await expect.poll(() => mutationsFor(api, "DELETE", "/api/nl/credentials/anima-test").length).toBe(1);
+    await expect(clear).toBeDisabled();
   });
 
   test("switches the active profile and clears transient discovery state", async ({ page, api }) => {

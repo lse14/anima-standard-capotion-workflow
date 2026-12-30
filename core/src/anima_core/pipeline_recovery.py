@@ -2,128 +2,49 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import re
 import threading
 from pathlib import Path
-from typing import Literal
 
 from . import PROTOCOL_VERSION
-from .contracts import SampleIssue
-from .commit_journal import CommitJournal, load as load_commit_journal
+from .annotation_publication import recover_annotation
+from .commit_journal import classify_export_recovery, load as load_commit_journal
 from .caption_overlay import CaptionOverlayWriter
 from .classify_overlay import ClassifyOverlayWriter
 from .count_review_overlay import CountReviewOverlayWriter
 from .db import StateDatabase
-from .db_scheduler import _complete_leased_sample_with_issue
-from .export_commit import ExportCommitCoordinator
-from .export_summary import UNLABELED_IMAGES_CODE
-from .job_preflight import config_from_dict
+from .export_recovery import recover_export_commit, recover_export_commits
+from .file_progress import Report, ignore_progress
+from .job_config import frozen_config
+from .lifecycle import finish_stopped_cancellation
+from .locks import DatasetLockError, release_export_lock, sweep_completed_claims
 from .nl_overlay import NlOverlayWriter
-from .ocr_sidecar import OcrSidecarError, parse_ocr_sidecar
-from .overlay import BaselineView, OverlayLayout, WorkingAnnotationView
-from .path_safety import PathSafetyError, assert_no_reparse_tree, file_fingerprint, safe_relative_path, sha256_file
+from .ocr_results import recover_ocr_prepared
+from .overlay import BaselineView, OverlayError, OverlayLayout, WorkingAnnotationView
+from .path_safety import PathSafetyError, assert_no_reparse_tree, manifest_image_matches, safe_relative_path
 from .pipeline_dispatch import PipelineError, _RUNTIMES
+from .policy_runner import complete_recovered_policy
 from .replace_overlay import ReplaceOverlayWriter
 from .token_budget_overlay import TokenBudgetOverlayWriter
 from .token_budget_review import TokenBudgetReviewService
 from .retention import RetentionManager
+from .restore_service import recover_pending_restores
 from .scheduler import BoundedScheduler
 
 
-ExportRecoveryKind = Literal["manual_recommit", "automatic_switch_recovery", "resolved"]
-
-
-def classify_export_recovery(journal: CommitJournal) -> ExportRecoveryKind:
-    """Classify directory recovery without changing any filesystem state."""
-    if journal.state in {"prepared", "declared", "staging", "staged", "backup_verified"}:
-        # The dataset is renamed to the rollback path one statement before the
-        # journal records `rollback_created`. When a crash lands in that window the
-        # dataset is absent and its full old copy sits in the rollback directory, so
-        # the journal's own `recover()` can put it back; asking the user for a
-        # recommit there would refuse because a rollback directory exists.
-        if not journal.dataset_root.exists() and journal.rollback_root.exists():
-            return "automatic_switch_recovery"
-        return "manual_recommit"
-    if journal.state in {"rollback_created", "rollback_required"}:
-        return "automatic_switch_recovery"
-    if journal.state in {"committed", "rolled_back"}:
-        return "resolved"
-    raise PipelineError("commit journal has no supported recovery classification")
-
-
-def _recover_ocr_prepared(
-    database: StateDatabase, layout: OverlayLayout, job_id: str, sample_id: int,
-    prepared_relative_path: str, expected_sha256: str,
-) -> bool | str:
-    row = database.get_sample_with_state(job_id, sample_id)
-    lease_id = row["lease_id"]
-    if (
-        row["current_module_id"] != "ocr" or row["status"] != "prepared"
-        or not isinstance(lease_id, str) or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
-        or safe_relative_path(prepared_relative_path) != f"prepared\\ocr\\{lease_id}.json"
-        or row["prepared_artifact_relative_path"] != prepared_relative_path
-        or row["prepared_artifact_sha256"] != expected_sha256
-    ):
-        raise PipelineError("OCR recovery metadata is invalid")
-    target = layout.ocr_sidecar_path(str(row["relative_image_path"]))
-    prepared = layout.resolve_prepared(prepared_relative_path)
-    if target.is_file():
-        if sha256_file(target) != expected_sha256:
-            raise PipelineError("OCR committed sidecar digest does not match prepared state")
-        payload = target.read_bytes()
-        if prepared.is_file() and sha256_file(prepared) == expected_sha256:
-            prepared.unlink()
-    else:
-        if not prepared.is_file() or sha256_file(prepared) != expected_sha256:
-            return False
-        payload = prepared.read_bytes()
+def _is_unstarted_paused_summary(summary: object) -> bool:
     try:
-        sidecar = parse_ocr_sidecar(
-            payload, expected_relative_image_path=str(row["relative_image_path"]),
+        return (
+            summary["status"] == "paused"  # type: ignore[index]
+            and int(summary["completed"]) == 0  # type: ignore[index]
+            and int(summary["failed"]) == 0  # type: ignore[index]
+            and int(summary["skipped"]) == 0  # type: ignore[index]
+            and int(summary["issue_count"]) == 0  # type: ignore[index]
+            and int(summary["worker_restart_count"]) == 0  # type: ignore[index]
+            and summary["started_at"] is None  # type: ignore[index]
+            and summary["finished_at"] is None  # type: ignore[index]
         )
-    except OcrSidecarError as exc:
-        raise PipelineError("OCR prepared sidecar is invalid") from exc
-    if sidecar.image.sizeBytes != int(row["image_size"]):
-        raise PipelineError("OCR prepared sidecar image identity is invalid")
-    if not target.is_file():
-        committed = layout.commit_ocr_prepared(
-            prepared_relative_path, expected_sha256, str(row["relative_image_path"]),
-        )
-        if sha256_file(committed) != expected_sha256:
-            raise PipelineError("OCR prepared sidecar commit digest is invalid")
-    if sidecar.status != "failed":
-        return True
-    if sidecar.error is None:
-        raise PipelineError("OCR failed prepared sidecar has no error")
-    issue = SampleIssue(
-        issueId=hashlib.sha256(
-            f"{job_id}\0{sample_id}\0ocr\0{sidecar.error.code}".encode("utf-8")
-        ).hexdigest(),
-        jobId=job_id,
-        sampleId=sample_id,
-        relativeImagePath=str(row["relative_image_path"]),
-        moduleId="ocr",
-        code=sidecar.error.code,
-        severity="warning",
-        blocking=False,
-        retriable=sidecar.error.retriable,
-        repairStartModule="ocr",
-        message=sidecar.error.message[:1024],
-        attempt=int(row["attempt"]),
-    )
-    _complete_leased_sample_with_issue(
-        database,
-        job_id,
-        "ocr",
-        sample_id,
-        lease_id=lease_id,
-        issue=issue,
-        allowed_statuses=("prepared",),
-    )
-    return "settled"
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 class PipelineRecoveryMixin:
@@ -153,31 +74,20 @@ class PipelineRecoveryMixin:
             interrupted = 0
             cursor: str | None = None
             while True:
-                page = database.page_active_jobs(after_job_id=cursor, limit=200)
+                page = database.page_active_jobs(after_job_id=cursor, limit=200, include_cancelling=True)
                 if not page:
                     break
                 for row in page:
                     job_id_value = str(row["job_id"])
                     if str(row["status"]) == "cancelling":
-                        # No worker survives a restart, so the leases it held can never
-                        # be released and the job could never finish cancelling.
-                        database.abandon_cancellation_work(job_id_value)
-                        if not database.count_in_flight(job_id_value):
-                            try:
-                                # Nothing is left to drain, so finish the cancellation
-                                # instead of parking the job in a state no action accepts.
-                                database.settle_cancellation(job_id_value)
-                            except ValueError:
-                                pass
+                        finish_stopped_cancellation(database, job_id_value)
+                        continue
                     database.mark_interrupted(job_id_value)
                     interrupted += 1
                 cursor = str(page[-1]["job_id"])
-            claims = database.clear_stale_dataset_claims()
-        finally:
-            database.close()
-        self.recover_pending_commits()
-        database = StateDatabase.open(self.database_path)
-        try:
+            recover_pending_restores(database)
+            recover_export_commits(database, cleanup=True)
+            claims = sweep_completed_claims(database)
             retention = RetentionManager(database).cleanup()
         finally:
             database.close()
@@ -192,116 +102,74 @@ class PipelineRecoveryMixin:
         """Resolve journaled directory switches before workers may be started."""
         database = StateDatabase.open(self.database_path)
         try:
-            cursor: str | None = None
-            while True:
-                page = database.page_overlay_jobs(after_job_id=cursor, limit=200)
-                if not page:
-                    return
-                for row in page:
-                    job_id = str(row["job_id"])
-                    cursor = job_id
-                    if not Path(str(row["overlay_root"])).exists():
-                        # A discarded or already pruned overlay is a resolved
-                        # terminal state; only the stale pointer is left.
-                        database.clear_workspace_metadata(job_id)
-                        continue
-                    layout = OverlayLayout.open_existing(
-                        str(row["overlay_root"]), job_id, allow_missing_dataset=True,
-                    )
-                    journal = load_commit_journal(layout)
-                    if journal is None:
-                        continue
-                    recovery_kind = classify_export_recovery(journal)
-                    if recovery_kind == "manual_recommit":
-                        database.mark_interrupted(
-                            job_id, allow_failed=str(row["status"]) == "failed",
-                        )
-                        continue
-                    result = ExportCommitCoordinator.recover(layout)
-                    # Startup recovery may already have frozen the job, so the
-                    # module it was interrupted in decides the outcome.
-                    status = str(row["status"])
-                    if status == "interrupted" and row["resume_status"]:
-                        status = str(row["resume_status"])
-                    if result == "committed" and status == "committing":
-                        terminal_status = "succeeded_with_issues" if database.module_diagnostic_count(
-                            job_id, "export", UNLABELED_IMAGES_CODE,
-                        ) > 0 else "succeeded"
-                        database.set_job_status(job_id, terminal_status, current_module_id="export")
-                    elif result == "rolled_back" and status in {"exporting", "committing", "cancelling"}:
-                        database.set_job_status(job_id, "failed", current_module_id="export")
+            recover_export_commits(database, cleanup=False)
         finally:
             database.close()
 
     @staticmethod
-    def _verify_source_fingerprints(database: StateDatabase, job_id: str) -> bool:
+    def _verify_source_fingerprints(database: StateDatabase, job_id: str, progress: Report = ignore_progress) -> bool:
         """Compare immutable manifest image fingerprints without materializing the manifest."""
         job = database.get_job(job_id)
-        source = Path(str(job["source_root"]))
+        source = Path(str(job["dataset_root"]))
+        visited = 0
+
+        def visit() -> None:
+            nonlocal visited
+            visited += 1
+            if visited % 256 == 0:
+                progress("recovery_scan", visited, None)
+
+        progress("recovery_scan", 0, None)
         try:
-            assert_no_reparse_tree(source)
+            assert_no_reparse_tree(source, on_entry=visit)
         except (OSError, PathSafetyError):
             return False
+        expected = int(job["sample_count"])
+        progress("recovery_images", 0, expected)
+        checked = 0
         cursor: int | None = None
         while True:
             page = database.page_samples(job_id, after_sample_id=cursor, limit=500)
             if not page:
-                return True
+                return checked == expected
+            if checked + len(page) > expected:
+                return False
             for row in page:
                 try:
-                    relative = safe_relative_path(str(row["relative_image_path"]))
-                    actual = file_fingerprint(source / Path(relative.replace("\\", os.sep)))
+                    if not manifest_image_matches(source, row):
+                        return False
                 except (OSError, PathSafetyError):
                     return False
-                if (
-                    actual["file_id"] != row["image_file_id"]
-                    or actual["size"] != row["image_size"]
-                    or actual["mtime_ns"] != row["image_mtime_ns"]
-                ):
-                    return False
             cursor = int(page[-1]["sample_id"])
+            checked += len(page)
+            progress("recovery_images", checked, expected)
 
     @staticmethod
     def _recover_policy_prepared(
         database: StateDatabase, layout: OverlayLayout, job_id: str, sample_id: int,
         prepared_relative_path: str, expected_sha256: str,
-    ) -> bool:
+    ) -> bool | str:
         row = database.get_sample_with_state(job_id, sample_id)
-        lease_id = row["lease_id"]
-        if (
-            row["current_module_id"] != "dropout" or row["status"] != "prepared"
-            or not isinstance(lease_id, str) or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
-            or safe_relative_path(prepared_relative_path) != f"prepared\\dropout\\{lease_id}.json"
-            or row["prepared_artifact_relative_path"] != prepared_relative_path
-            or row["prepared_artifact_sha256"] != expected_sha256
-        ):
-            raise PipelineError("policy recovery metadata is invalid")
-        target = layout.annotation_path(str(row["annotation_key"]), ".json")
-        prepared = layout.resolve_prepared(prepared_relative_path)
-        if target.is_file() and sha256_file(target) == expected_sha256:
-            if prepared.is_file() and sha256_file(prepared) == expected_sha256:
-                prepared.unlink()
-            return True
-        if not prepared.is_file() or sha256_file(prepared) != expected_sha256:
+        if not recover_annotation(layout, row, "dropout", prepared_relative_path, expected_sha256):
             return False
-        committed = layout.commit_prepared(prepared_relative_path, expected_sha256, str(row["annotation_key"]), ".json")
-        return sha256_file(committed) == expected_sha256
+        target = layout.annotation_path(str(row["annotation_key"]), ".json")
+        complete_recovered_policy(database, job_id, sample_id, row["lease_id"], target, expected_sha256)
+        return "settled"
 
     def recover_job(self, job_id: str, *, confirmed: bool) -> dict[str, object]:
         """Run the explicit recovery protocol and restart only a safe current module."""
-        with self._lock:
-            if job_id in self._threads:
-                raise PipelineError("job pipeline is already running")
+        with self.job_operations.claim(job_id), self.file_progress.track(job_id) as progress:
+            with self._lock:
+                if job_id in self._threads:
+                    raise PipelineError("job pipeline is already running")
             database = StateDatabase.open(self.database_path)
-            thread: threading.Thread | None = None
+            reopened = False
             try:
                 job = database.get_job(job_id)
                 try:
-                    config = config_from_dict(json.loads(str(job["config_json"])))
-                except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                    raise PipelineError("frozen JobConfig cannot be recovered") from exc
-                if config.config_hash != job["config_hash"]:
-                    raise PipelineError("frozen JobConfig hash no longer matches")
+                    config = frozen_config(job)
+                except (ValueError, TypeError) as exc:
+                    raise PipelineError(f"frozen JobConfig cannot be recovered. {exc}") from exc
                 module_id = job["current_module_id"]
                 resume_status = job["resume_status"]
                 if not isinstance(job["overlay_root"], str) or not job["overlay_root"]:
@@ -310,22 +178,32 @@ class PipelineRecoveryMixin:
                 if module_id == "export" and job["status"] == "interrupted":
                     summary = database.module_summary(job_id, "export")
                     journal = load_commit_journal(layout)
-                    if (
-                        summary["status"] == "completed"
-                        and journal is not None
-                        and classify_export_recovery(journal) == "manual_recommit"
-                    ):
-                        return {
-                            "jobId": job_id,
-                            "returnedLeases": 0,
-                            "committedPrepared": 0,
-                            "repeatedPrepared": 0,
-                            "pendingApiDecisions": 0,
-                            "started": False,
-                            "status": "interrupted",
-                            "recoveryKind": "export_recommit",
+                    if summary["status"] == "completed" and journal is not None:
+                        inactive = {
+                            "jobId": job_id, "returnedLeases": 0, "committedPrepared": 0,
+                            "repeatedPrepared": 0, "pendingApiDecisions": 0, "started": False,
                         }
+                        if classify_export_recovery(journal) == "manual_recommit":
+                            return {**inactive, "status": "interrupted", "recoveryKind": "export_recommit"}
+                        if journal.state == "committed" and resume_status == "committing":
+                            if not confirmed:
+                                raise PipelineError("recovery requires explicit confirmation")
+                            progress("recovery_settle", 0, None)
+                            try:
+                                reopened = self._recovery_locks.reopen(database, job_id, job["dataset_root"])
+                                recover_export_commit(database, job, cleanup=True)
+                                release_export_lock(database, job_id)
+                            except (OSError, ValueError, RuntimeError) as exc:
+                                raise PipelineError(f"could not finish published export. {exc}") from exc
+                            return {**inactive, "status": str(database.get_job(job_id)["status"])}
                 target_status = self._recovery_target_status(module_id)
+                summary = next((row for row in database.module_summaries(job_id)
+                                if row["module_id"] == module_id), None)
+                # Count and Token Budget own both a worker queue and a human
+                # review screen. Only return to review after it was entered.
+                # Older review-only records may have no active queue at all.
+                if target_status == "reviewing" and resume_status == "running" and summary is not None:
+                    target_status = "running"
                 if not isinstance(resume_status, str):
                     raise PipelineError("interrupted job has no recoverable worker state")
                 # A module that finished with issues moves the job to `reviewing`
@@ -339,12 +217,35 @@ class PipelineRecoveryMixin:
                 if resume_status not in allowed_resume_statuses:
                     raise PipelineError("persisted recovery target is incompatible with current module")
                 view = WorkingAnnotationView(BaselineView(Path(str(job["dataset_root"]))), layout)
-                if module_id == "token_budget":
-                    # Review-owned unprepared leases must return to the failed review
-                    # state before generic recovery would otherwise make them pending.
-                    TokenBudgetReviewService(database, job_id)._recover_leased_applies()
+
+                def report_check(phase: str, checked: int, total: int | None) -> None:
+                    if self.job_operations.closing.is_set():
+                        raise PipelineError("recovery stopped before settlement because the application is closing")
+                    progress(phase, checked, total)
+
+                def verify_sources() -> bool:
+                    nonlocal reopened
+                    try:
+                        reopened = self._recovery_locks.reopen(database, job_id, job["dataset_root"])
+                    except (DatasetLockError, PathSafetyError, OSError) as exc:
+                        raise PipelineError(f"cannot lock workspace for recovery. {exc}") from exc
+                    return self._verify_source_fingerprints(database, job_id, report_check)
+
+                def before_settlement() -> None:
+                    report_check("recovery_settle", 0, None)
+                    # Only a confirmed, verified recovery may reset a review lease.
+                    if module_id == "token_budget":
+                        TokenBudgetReviewService(database, job_id).recover_applies(job, layout, before_scheduler=True)
 
                 def commit_prepared(_: str, sample_id: int, relative: str, digest: str) -> bool | str:
+                    state = database.get_sample_state(job_id, sample_id)
+                    lease = state["lease_id"]
+                    suffix = ".txt" if module_id == "caption" else ".json"
+                    if (
+                        state["current_module_id"] != module_id or not isinstance(lease, str)
+                        or safe_relative_path(relative) != f"prepared\\{module_id}\\{lease}{suffix}"
+                    ):
+                        raise PipelineError("prepared output does not belong to the current module and lease")
                     if module_id == "caption":
                         return CaptionOverlayWriter.open_for_job(database, job_id).recover_prepared(job_id, sample_id, relative, digest)
                     if module_id == "classify":
@@ -352,17 +253,19 @@ class PipelineRecoveryMixin:
                     if module_id == "replace":
                         return ReplaceOverlayWriter(database, layout, job_id).recover_prepared(job_id, sample_id, relative, digest)
                     if module_id == "ocr":
-                        return _recover_ocr_prepared(database, layout, job_id, sample_id, relative, digest)
-                    if module_id == "nl":
-                        return NlOverlayWriter(database, layout, view, job_id).recover_prepared(job_id, sample_id, relative, digest)
+                        try:
+                            return recover_ocr_prepared(database, layout, job_id, sample_id, relative, digest, config.ocr)
+                        except (OSError, ValueError, OverlayError) as exc:
+                            raise PipelineError("OCR sidecar recovery failed validation") from exc
+                    if nl_writer is not None:
+                        return nl_writer.recover_for_scheduler(job_id, sample_id, relative, digest)
                     if module_id == "count_review":
                         return CountReviewOverlayWriter(database, layout, view, job_id).recover_prepared(job_id, sample_id, relative, digest)
                     if module_id == "dropout":
                         return self._recover_policy_prepared(database, layout, job_id, sample_id, relative, digest)
                     if module_id == "token_budget":
-                        state = database.get_sample_with_state(job_id, sample_id)
                         if state["worker_instance_id"] == "token-budget-review":
-                            return TokenBudgetReviewService(database, job_id)._recover_prepared_apply(
+                            return TokenBudgetReviewService(database, job_id).recover_prepared_apply(
                                 job,
                                 layout,
                                 sample_id=sample_id,
@@ -377,7 +280,8 @@ class PipelineRecoveryMixin:
                 report = BoundedScheduler(database).recover(
                     job_id, confirmed=confirmed, expected_config_hash=config.config_hash,
                     manifest_schema_version=1, protocol_version=PROTOCOL_VERSION,
-                    verify_source_fingerprints=lambda: self._verify_source_fingerprints(database, job_id),
+                    verify_source_fingerprints=verify_sources,
+                    before_settlement=before_settlement,
                     commit_prepared=commit_prepared,
                     commit_response_staged=(nl_writer.commit_staged if nl_writer is not None else None),
                 )
@@ -396,39 +300,49 @@ class PipelineRecoveryMixin:
                         )
                     response["status"] = "interrupted"
                     return response
-                if job["status"] == "cancelled_recoverable":
-                    database.clear_cancellation_metadata(job_id)
-                database.set_job_status(
-                    job_id,
-                    target_status,
-                    current_module_id=module_id if isinstance(module_id, str) else None,
-                    resume_status=None,
-                )
-                response["status"] = target_status
-                if target_status == "reviewing":
+                with self._lock:
+                    module = module_id if isinstance(module_id, str) else None
+                    paused = summary is not None and summary["status"] == "paused"
+                    with database.transaction(immediate=True):
+                        current = database.get_job(job_id)
+                        if any(current[key] != job[key] for key in (
+                            "status", "resume_status", "current_module_id", "config_hash",
+                        )):
+                            raise PipelineError("task changed during recovery")
+                        if paused and module is not None:
+                            # A future pause has no queue yet. All other pauses
+                            # must retain the partially processed queue as-is.
+                            active = "pending" if _is_unstarted_paused_summary(summary) else "running"
+                            database.set_module_summary(job_id, module, status=active)
+                        if job["cancel_requested_at"] is not None or job["status"] == "cancelled_recoverable":
+                            database.clear_cancellation_metadata(job_id)
+                        database.set_job_status(job_id, target_status, current_module_id=module, resume_status=None)
+                    response["status"] = target_status
+                    if target_status == "reviewing":
+                        return response
+                    try:
+                        thread = threading.Thread(
+                            target=self._thread_main, args=(job_id, target_status != "preparing_workspace"),
+                            daemon=True, name=f"anima-{job_id[:12]}",
+                        )
+                        self._threads[job_id] = thread
+                        thread.start()
+                    except Exception:
+                        self._threads.pop(job_id, None)
+                        with database.transaction(immediate=True):
+                            current = database.get_job(job_id)
+                            if current["status"] == target_status and current["current_module_id"] == module:
+                                if paused and module is not None:
+                                    database.set_module_summary(job_id, module, status="paused")
+                                database.set_job_status(
+                                    job_id, "interrupted", current_module_id=module, resume_status=target_status,
+                                )
+                        raise
+                    response["started"] = True
                     return response
-                thread = threading.Thread(
-                    target=self._thread_main, args=(job_id, target_status != "preparing_workspace"),
-                    daemon=True, name=f"anima-{job_id[:12]}",
-                )
-                self._threads[job_id] = thread
-                response["started"] = True
+            except Exception:
+                if reopened:
+                    self._recovery_locks.park(job_id)
+                raise
             finally:
                 database.close()
-            assert thread is not None
-            try:
-                thread.start()
-            except Exception:
-                self._threads.pop(job_id, None)
-                database = StateDatabase.open(self.database_path)
-                try:
-                    database.set_job_status(
-                        job_id,
-                        "interrupted",
-                        current_module_id=module_id if isinstance(module_id, str) else None,
-                        resume_status=target_status,
-                    )
-                finally:
-                    database.close()
-                raise
-            return response

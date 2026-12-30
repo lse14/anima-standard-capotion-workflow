@@ -83,9 +83,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Dependency lock verification failed' }
 
 $base = Join-Path $install 'runtimes\_base'
 $runtimeJobs = @(
-    @{ Id = 'core'; Lock = 'core'; Source = (Join-Path $repo 'core\src\anima_core'); SharedSource = (Join-Path $repo 'shared\anima_caption_format\anima_caption_format') },
+    @{ Id = 'core'; Lock = 'core'; Source = (Join-Path $repo 'core\src\anima_core'); SharedSource = @((Join-Path $repo 'shared\anima_caption_format\anima_caption_format'), (Join-Path $repo 'shared\anima_dictionary\anima_dictionary')) },
     @{ Id = 'caption-e621'; Lock = 'caption-e621'; Source = (Join-Path $repo 'workers\caption\src\anima_caption_worker') },
-    @{ Id = 'classify-e621'; Lock = 'classify-e621'; Source = (Join-Path $repo 'workers\classify\src\anima_classify_worker') },
+    @{ Id = 'classify-e621'; Lock = 'classify-e621'; Source = (Join-Path $repo 'workers\classify\src\anima_classify_worker'); SharedSource = (Join-Path $repo 'shared\anima_dictionary\anima_dictionary') },
     @{ Id = 'replace-e621'; Lock = 'replace-e621'; Source = (Join-Path $repo 'workers\replace\src\anima_replace_worker') },
     @{ Id = 'nl'; Lock = 'nl'; Source = (Join-Path $repo 'workers\nl\src\anima_nl_worker') },
     @{ Id = 'export'; Lock = 'export'; Source = (Join-Path $repo 'workers\export\src\anima_export_worker'); SharedSource = (Join-Path $repo 'shared\anima_caption_format\anima_caption_format') },

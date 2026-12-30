@@ -14,6 +14,7 @@ if ([System.StringComparer]::OrdinalIgnoreCase.Equals($project.TrimEnd('\'), $sc
 $trees = @(
     @{ Runtime = 'caption-e621'; Source = 'workers\caption\src\anima_caption_worker'; Package = 'anima_caption_worker' },
     @{ Runtime = 'classify-e621'; Source = 'workers\classify\src\anima_classify_worker'; Package = 'anima_classify_worker' },
+    @{ Runtime = 'classify-e621'; Source = 'shared\anima_dictionary\anima_dictionary'; Package = 'anima_dictionary'; Shared = $true },
     @{ Runtime = 'replace-e621'; Source = 'workers\replace\src\anima_replace_worker'; Package = 'anima_replace_worker' },
     @{ Runtime = 'nl'; Source = 'workers\nl\src\anima_nl_worker'; Package = 'anima_nl_worker' },
     @{ Runtime = 'policy'; Source = 'workers\policy\src\anima_policy_worker'; Package = 'anima_policy_worker' }
@@ -24,14 +25,19 @@ foreach ($tree in $trees) {
     $sourceRoot = Join-Path $project $tree.Source
     $targetRoot = Join-Path $project (".runtime-build\runtimes\{0}\Lib\site-packages\{1}" -f $tree.Runtime, $tree.Package)
     if (-not (Test-Path -LiteralPath $sourceRoot -PathType Container)) { throw "source package missing: $sourceRoot" }
-    if (-not (Test-Path -LiteralPath $targetRoot -PathType Container)) { throw "assembled package missing: $targetRoot" }
+    $hasTarget = Test-Path -LiteralPath $targetRoot -PathType Container
+    if (-not $hasTarget -and (-not $tree.Shared -or (Test-Path -LiteralPath $targetRoot))) {
+        throw "assembled package missing: $targetRoot"
+    }
     $sourceFiles = @{}
     Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -Filter '*.py' | ForEach-Object {
         $sourceFiles[$_.FullName.Substring($sourceRoot.Length).TrimStart('\')] = $_
     }
     $targetFiles = @{}
-    Get-ChildItem -LiteralPath $targetRoot -File -Recurse -Filter '*.py' | ForEach-Object {
-        if ($_.FullName -notmatch '\\__pycache__\\') { $targetFiles[$_.FullName.Substring($targetRoot.Length).TrimStart('\')] = $_ }
+    if ($hasTarget) {
+        Get-ChildItem -LiteralPath $targetRoot -File -Recurse -Filter '*.py' | ForEach-Object {
+            if ($_.FullName -notmatch '\\__pycache__\\') { $targetFiles[$_.FullName.Substring($targetRoot.Length).TrimStart('\')] = $_ }
+        }
     }
     foreach ($relative in $sourceFiles.Keys) {
         $source = $sourceFiles[$relative]
@@ -68,7 +74,7 @@ $toolchain = Join-Path $project '.toolchains\Python-3.11.15\PCbuild\amd64\python
 $generator = Join-Path $project 'packaging\scripts\generate_runtime_manifests.py'
 $installRoot = Join-Path $project '.runtime-build'
 $requirementsRoot = Join-Path $project 'packaging\requirements'
-foreach ($runtime in $trees.Runtime) {
+foreach ($runtime in ($trees.Runtime | Select-Object -Unique)) {
     & $toolchain -B -I $generator --install-root $installRoot --requirements-root $requirementsRoot --runtime-id $runtime
     if ($LASTEXITCODE -ne 0) { throw "runtime manifest generation failed for $runtime with exit code $LASTEXITCODE" }
 }

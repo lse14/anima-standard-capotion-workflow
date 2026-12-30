@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import subprocess
 import uuid
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,15 +13,17 @@ from .caption_runner import CaptionRunner
 from .classify_overlay import ClassifyOverlayWriter
 from .classify_resource import ClassifyResourceError, load_classify_resource_from_install
 from .classify_runner import ClassifyRunner
-from .contracts import job_config_supports_caption_input_txt_mode, job_config_supports_ocr_device
+from .contracts import job_config_supports_ocr_device, local_nl_from_txt
 from .count_review_overlay import CountReviewOverlayWriter
 from .count_review_runner import CountReviewRunner
 from .credentials import CredentialStoreError
 from .db import StateDatabase
 from .export_runner import ExportRunner
+from .file_progress import FileProgress
+from .gpu_temperature import GpuGuard, needs_gpu_slot
 from .nl_overlay import NlOverlayWriter
-from .nl_profiles import NlProfileError
-from .nl_runner import NlApiCredentials, NlRunner
+from .nl_runner import NlRunner
+from .nl_runtime import MOSS_BUDGET_ERROR, NlApiCredentials, moss_budget_confirmed, resolve_credentials
 from .ocr_overlay import OcrWorkingSidecarView
 from .ocr_runner import OcrRunner
 from .ocr_runtime_binding import (
@@ -31,10 +33,11 @@ from .ocr_runtime_binding import (
     write_execution_request,
     write_runtime_binding,
 )
+from .ocr_cuda_probe import OcrProbeError, probe_cuda
 from .overlay import BaselineView, OverlayError, OverlayLayout, WorkingAnnotationView
 from .policy_runner import PolicyRunner
 from .token_budget_runner import TokenBudgetRunner
-from .raw_e621 import parse_raw_e621_annotation
+from .raw_e621 import RawE621Annotation, parse_raw_e621_annotation
 from .replace_overlay import ReplaceOverlayWriter
 from .replace_runner import ReplaceRunner
 from .resource_catalog import (
@@ -76,17 +79,11 @@ class _NoExchangeTransport:
         raise PipelineError("NL transport was used while API calls are disabled")
 
 
-def _is_input_txt_nl(config: dict[str, object]) -> bool:
-    caption = config.get("caption")
-    return (
-        job_config_supports_caption_input_txt_mode(config.get("schemaVersion"))
-        and isinstance(caption, dict)
-        and caption.get("inputTxtMode") == "nl"
-    )
-
-
 class PipelineDispatchMixin:
     """Runtime selection, resource validation, credentials, and runner dispatch."""
+
+    gpu_guard: GpuGuard
+    file_progress: FileProgress
 
     def _spawn_transport(self, module_id: str) -> StdioJsonlTransport:
         runtime_id, owner = _RUNTIMES[module_id]
@@ -135,50 +132,14 @@ class PipelineDispatchMixin:
         except Exception as exc:
             raise PipelineError("OCR runtime is unavailable") from exc
 
-    @staticmethod
-    def _probe_ocr_gpu_runtime(launch: object, install_root: Path) -> int | None:
+    def _probe_ocr_gpu_runtime(self, launch: object, install_root: Path) -> int | None:
         interpreter = getattr(launch, "interpreter", None)
         environment = getattr(launch, "environment", None)
         if not isinstance(interpreter, Path) or not isinstance(environment, dict):
             raise PipelineError("CUDA OCR runtime is unavailable")
-        probe = (
-            "import json, math, paddle\n"
-            "if not paddle.device.is_compiled_with_cuda() or paddle.device.cuda.device_count() < 1: raise SystemExit(2)\n"
-            "paddle.set_device('gpu:0')\n"
-            "left = paddle.to_tensor([[2.0, 3.0]], dtype='float32')\n"
-            "right = paddle.to_tensor([[4.0], [5.0]], dtype='float32')\n"
-            "product = paddle.matmul(left, right)\n"
-            "paddle.device.synchronize()\n"
-            "value = float(product.numpy()[0][0])\n"
-            "expected = 23.0\n"
-            "if not math.isfinite(value) or value != expected: raise SystemExit(3)\n"
-            "try:\n"
-            " total = int(paddle.device.cuda.get_device_properties(0).total_memory)\n"
-            "except Exception:\n"
-            " total = None\n"
-            "print(json.dumps({'totalVramBytes': total if total is None or total >= 0 else None}, separators=(',', ':')))\n"
-        )
         try:
-            completed = subprocess.run(
-                [str(interpreter), "-B", "-I", "-c", probe],
-                cwd=str(install_root),
-                env=environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if completed.returncode != 0 or len(completed.stdout) > 1024:
-                raise PipelineError("CUDA OCR runtime is unavailable")
-            result = json.loads(completed.stdout)
-            if not isinstance(result, dict) or set(result) != {"totalVramBytes"}:
-                raise PipelineError("CUDA OCR runtime is unavailable")
-            total = result["totalVramBytes"]
-            if total is not None and (type(total) is not int or total < 0):
-                raise PipelineError("CUDA OCR runtime is unavailable")
-            return total
-        except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            return probe_cuda(interpreter, install_root, environment, self.job_operations.closing)
+        except OcrProbeError as exc:
             raise PipelineError("CUDA OCR runtime is unavailable") from exc
 
     def _select_ocr_runtime(
@@ -344,157 +305,206 @@ class PipelineDispatchMixin:
         nl = config.get("nl")
         if not isinstance(nl, dict):
             raise PipelineError("frozen NL configuration is invalid")
-        runtime = nl.get("apiRuntime")
-        persisted_runtime = None
-        if database is not None:
-            evidence = database.get_runtime_evidence(job_id) if job_id is not None else None
-            if isinstance(evidence, dict) and isinstance(evidence.get("_nlApiRuntime"), dict):
-                persisted_runtime = evidence["_nlApiRuntime"]
-        if isinstance(persisted_runtime, dict):
-            runtime = persisted_runtime
-        if isinstance(runtime, dict):
-            try:
-                secret = self.credential_store.load(str(runtime["credentialRef"]))
-                return NlApiCredentials(
-                    str(runtime["endpoint"]), str(runtime["model"]), secret,
-                    runtime.get("backupModel") if isinstance(runtime.get("backupModel"), str) else None,
-                    str(runtime.get("protocol", "openai_chat_completions")),
-                    str(runtime.get("providerLabel", "gemini-relay")),
-                    str(runtime.get("jsonMode", "prompt_only")),
-                    int(runtime.get("revision", 1)),
-                    dict(runtime.get("policy", {})) if persisted_runtime is not None and isinstance(runtime.get("policy"), dict) else None,
-                )
-            except (CredentialStoreError, KeyError, TypeError, ValueError) as exc:
-                raise PipelineError("NL frozen API runtime or DPAPI credential is unavailable") from exc
-        profile_id = nl.get("apiProfileId", "default")
-        if not isinstance(profile_id, str):
-            raise PipelineError("frozen NL profile reference is invalid")
+        evidence = database.get_runtime_evidence(job_id) if database is not None and job_id is not None else {}
         try:
-            profile = next(item for item in self.profile_store.load_all() if item.profileId == profile_id)
-            secret = self.credential_store.load(profile.apiCredentialRef)
-        except (StopIteration, NlProfileError, CredentialStoreError) as exc:
-            raise PipelineError("NL profile or DPAPI credential is unavailable") from exc
-        return NlApiCredentials(
-            profile.endpoint, profile.model, secret, profile.backupModel,
-            profile.protocol, profile.providerLabel, profile.jsonMode, profile.revision,
-        )
+            return resolve_credentials(nl, evidence, profiles=self.profile_store, store=self.credential_store)
+        except (CredentialStoreError, KeyError, TypeError, ValueError) as exc:
+            raise PipelineError("NL frozen API runtime or DPAPI credential is unavailable") from exc
 
     def _run_active_module(self, database: StateDatabase, scheduler: BoundedScheduler, job_id: str, module_id: str, config: dict[str, object]) -> str:
+        runner = _RUNNERS.get(module_id)
+        if runner is None:
+            raise PipelineError(f"unknown module: {module_id}")
         job = database.get_job(job_id)
         overlay_root = job["overlay_root"]
         if not isinstance(overlay_root, str) or not overlay_root:
             raise PipelineError("prepared job has no annotation overlay")
         layout = OverlayLayout.open_existing(overlay_root, job_id)
         view = WorkingAnnotationView(BaselineView(Path(str(job["dataset_root"]))), layout)
-        raw_e621_reader = lambda annotation_key: parse_raw_e621_annotation(
-            view.baseline.read(annotation_key, ".json")
+        run = _ModuleRun(self, database, scheduler, view, job_id, f"{module_id}-{uuid.uuid4().hex}", config)
+        return run.dispatch(module_id, lambda: runner(run))
+
+
+@dataclass(frozen=True, slots=True)
+class _ModuleRun:
+    """One dispatch. Each module owns its resources, transport lifetime and result adapter."""
+
+    service: PipelineDispatchMixin
+    database: StateDatabase
+    scheduler: BoundedScheduler
+    view: WorkingAnnotationView
+    job_id: str
+    worker_instance_id: str
+    config: dict[str, object]
+
+    def dispatch(self, module: str, operation: Callable[[], str], *, runtime: str | None = None) -> str:
+        guard = getattr(self.service, "gpu_guard", None)
+        if guard is None or not needs_gpu_slot(module, self.config.get(module), runtime=runtime):
+            return operation()
+        return guard.run(self.database, self.scheduler, self.service.file_progress, self.job_id, module, operation)
+
+    def read_raw_e621(self, annotation_key: str) -> RawE621Annotation | None:
+        return parse_raw_e621_annotation(self.view.baseline.read(annotation_key, ".json"))
+
+    def caption(self) -> str:
+        resource_path, fingerprint = self.service._selected_resource(self.config, "caption")
+        caption_package = self.service._selected_catalog_package(self.config, "caption")
+        classify_root, classify_resource_path, classify_fingerprint, _ = self.service._selected_classify_resource(
+            self.config, self.view.overlay,
         )
-        worker_instance_id = f"{module_id}-{uuid.uuid4().hex}"
-        if module_id == "caption":
-            resource_path, fingerprint = self._selected_resource(config, "caption")
-            caption_package = self._selected_catalog_package(config, "caption")
-            classify_root, classify_resource_path, classify_fingerprint, _ = self._selected_classify_resource(config, layout)
-            if classify_fingerprint != config["classify"]["resourceFingerprint"]:
-                raise PipelineError("frozen classification resource fingerprint changed")
-            with self._spawn_transport("caption") as transport:
-                return CaptionRunner(database, scheduler, transport, job_id=job_id, worker_instance_id=worker_instance_id,
-                    resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint,
-                    resource_profile=caption_package.profile,
-                    classify_resource_manifest_relative_path=classify_resource_path,
-                    classify_install_root=classify_root,
-                    result_consumer=CaptionOverlayWriter.open_for_job(database, job_id),
-                    raw_e621_reader=raw_e621_reader,
-                    install_root=self.resource_root).run().status
-        if module_id == "classify":
-            classify_root, resource_path, fingerprint, _ = self._selected_classify_resource(config, layout)
-            with self._spawn_transport("classify") as transport:
-                return ClassifyRunner(database, scheduler, transport, view, ClassifyOverlayWriter.open_for_job(database, job_id),
-                    job_id=job_id, worker_instance_id=worker_instance_id, install_root=classify_root,
-                    resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint,
-                    raw_e621_reader=raw_e621_reader).run().status
-        if module_id == "replace":
-            replace = config.get("replace")
-            if not isinstance(replace, dict):
-                raise PipelineError("frozen replace configuration is invalid")
-            runner_args: dict[str, object] = {}
-            if replace.get("indexMode") == "bundled":
-                resource_path, fingerprint = self._selected_resource(config, "replace")
-                runner_args = {"resource_manifest_relative_path": resource_path, "resource_fingerprint": fingerprint}
-            elif replace.get("indexMode") == "custom":
-                digest, rule_count = replace.get("customIndexSha256"), replace.get("customIndexRuleCount")
-                if not isinstance(digest, str) or type(rule_count) is not int:
-                    raise PipelineError("frozen custom replace index metadata is invalid")
-                runner_args = {"custom_index_path": str(layout.resource_path("replace\\custom-index.csv")), "custom_index_overlay_root": str(layout.root), "custom_index_sha256": digest, "custom_index_rule_count": rule_count}
-            else:
-                raise PipelineError("frozen replace index mode is invalid")
-            with self._spawn_transport("replace") as transport:
-                return ReplaceRunner(database, scheduler, transport, view, ReplaceOverlayWriter(database, layout, job_id),
-                    job_id=job_id, worker_instance_id=worker_instance_id, install_root=str(self.resource_root),
-                    **runner_args).run()
-        if module_id == "count_review":
-            return CountReviewRunner(
-                database,
-                scheduler,
-                CountReviewOverlayWriter(database, layout, view, job_id),
-                job_id=job_id,
-                worker_instance_id=worker_instance_id,
-            ).run()
-        if module_id == "dropout":
-            resource_path, fingerprint = self._selected_resource(config, "dropout")
-            with self._spawn_transport("dropout") as transport:
-                return PolicyRunner(database, scheduler, transport, view, job_id=job_id,
-                worker_instance_id=worker_instance_id, install_root=self.resource_root,
-                resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint).run()
-        if module_id == "token_budget":
-            with self._spawn_transport("token_budget") as transport:
-                return TokenBudgetRunner(database, scheduler, transport, view, job_id=job_id,
-                    worker_instance_id=worker_instance_id).run()
-        if module_id == "ocr":
-            ocr = config.get("ocr")
-            if not isinstance(ocr, dict):
-                raise PipelineError("frozen OCR configuration is invalid")
-            ocr_view = OcrWorkingSidecarView(Path(str(job["dataset_root"])), layout)
-            if ocr.get("enabled") is not True:
-                return OcrRunner(database, scheduler, _NoExchangeTransport(), ocr_view, job_id=job_id,
-                    worker_instance_id=worker_instance_id,
-                    resource_manifest_relative_path="",
-                    resource_fingerprint="").run().status
-            resource_path, fingerprint = self._selected_resource(config, "ocr")
-            if not job_config_supports_ocr_device(config.get("schemaVersion")):
-                with self._spawn_transport("ocr") as transport:
-                    return OcrRunner(database, scheduler, transport, ocr_view, job_id=job_id,
-                        worker_instance_id=worker_instance_id,
-                        resource_manifest_relative_path=resource_path,
-                        resource_fingerprint=fingerprint).run().status
-            binding_path = self._ocr_binding_path(database, job_id, layout)
-            selection = self._select_ocr_runtime(database, job_id, config, binding_path)
-            with self._spawn_ocr_transport(selection.runtime_id) as transport:
-                return OcrRunner(database, scheduler, transport, ocr_view, job_id=job_id,
-                    worker_instance_id=worker_instance_id,
+        if classify_fingerprint != self.config["classify"]["resourceFingerprint"]:
+            raise PipelineError("frozen classification resource fingerprint changed")
+        with self.service._spawn_transport("caption") as transport:
+            return CaptionRunner(
+                self.database, self.scheduler, transport, job_id=self.job_id, worker_instance_id=self.worker_instance_id,
+                resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint,
+                resource_profile=caption_package.profile,
+                classify_resource_manifest_relative_path=classify_resource_path,
+                classify_install_root=classify_root,
+                result_consumer=CaptionOverlayWriter.open_for_job(self.database, self.job_id),
+                raw_e621_reader=self.read_raw_e621,
+                install_root=self.service.resource_root).run().status
+
+    def classify(self) -> str:
+        classify_root, resource_path, fingerprint, _ = self.service._selected_classify_resource(self.config, self.view.overlay)
+        with self.service._spawn_transport("classify") as transport:
+            return ClassifyRunner(
+                self.database, self.scheduler, transport, self.view, ClassifyOverlayWriter.open_for_job(self.database, self.job_id),
+                job_id=self.job_id, worker_instance_id=self.worker_instance_id, install_root=classify_root,
+                resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint,
+                raw_e621_reader=self.read_raw_e621).run().status
+
+    def replace(self) -> str:
+        replace = self.config.get("replace")
+        if not isinstance(replace, dict):
+            raise PipelineError("frozen replace configuration is invalid")
+        runner_args: dict[str, object] = {}
+        if replace.get("indexMode") == "bundled":
+            resource_path, fingerprint = self.service._selected_resource(self.config, "replace")
+            runner_args = {"resource_manifest_relative_path": resource_path, "resource_fingerprint": fingerprint}
+        elif replace.get("indexMode") == "custom":
+            digest, rule_count = replace.get("customIndexSha256"), replace.get("customIndexRuleCount")
+            if not isinstance(digest, str) or type(rule_count) is not int:
+                raise PipelineError("frozen custom replace index metadata is invalid")
+            runner_args = {
+                "custom_index_path": str(self.view.overlay.resource_path("replace\\custom-index.csv")),
+                "custom_index_overlay_root": str(self.view.overlay.root),
+                "custom_index_sha256": digest, "custom_index_rule_count": rule_count,
+            }
+        else:
+            raise PipelineError("frozen replace index mode is invalid")
+        with self.service._spawn_transport("replace") as transport:
+            return ReplaceRunner(
+                self.database, self.scheduler, transport, self.view,
+                ReplaceOverlayWriter(self.database, self.view.overlay, self.job_id),
+                job_id=self.job_id, worker_instance_id=self.worker_instance_id, install_root=str(self.service.resource_root),
+                **runner_args).run()
+
+    def ocr(self) -> str:
+        ocr = self.config.get("ocr")
+        if not isinstance(ocr, dict):
+            raise PipelineError("frozen OCR configuration is invalid")
+        ocr_view = OcrWorkingSidecarView(self.view.baseline.dataset_root, self.view.overlay)
+        if ocr.get("enabled") is not True:
+            return OcrRunner(self.database, self.scheduler, _NoExchangeTransport(), ocr_view, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id,
+                resource_manifest_relative_path="",
+                resource_fingerprint="").run().status
+        resource_path, fingerprint = self.service._selected_resource(self.config, "ocr")
+        if not job_config_supports_ocr_device(self.config.get("schemaVersion")):
+            with self.service._spawn_transport("ocr") as transport:
+                return OcrRunner(self.database, self.scheduler, transport, ocr_view, job_id=self.job_id,
+                    worker_instance_id=self.worker_instance_id,
                     resource_manifest_relative_path=resource_path,
-                    resource_fingerprint=fingerprint,
-                    runtime_id=selection.runtime_id,
-                    runtime_fingerprint=selection.runtime_fingerprint,
-                    binding_path=binding_path,
-                    total_vram_bytes=selection.total_vram_bytes,
-                    startup_reason=selection.startup_reason).run().status
-        if module_id == "export":
-            with self._spawn_transport("export") as transport:
-                return ExportRunner(database, scheduler, transport, view, job_id=job_id,
-                    worker_instance_id=worker_instance_id).run()
-        nl = config["nl"]
+                    resource_fingerprint=fingerprint).run().status
+        binding_path = self.service._ocr_binding_path(self.database, self.job_id, self.view.overlay)
+        selection = self.service._select_ocr_runtime(self.database, self.job_id, self.config, binding_path)
+        # Only the frozen runtime selection establishes whether auto actually needs the GPU.
+        return self.dispatch("ocr", lambda: self._bound_ocr(
+            selection, ocr_view, binding_path, resource_path, fingerprint,
+        ), runtime=selection.runtime_id)
+
+    def _bound_ocr(
+        self, selection: _OcrRuntimeSelection, ocr_view: OcrWorkingSidecarView, binding_path: Path,
+        resource_path: str, fingerprint: str,
+    ) -> str:
+        with ExitStack() as worker:
+            def open_worker() -> StdioJsonlTransport:
+                # Release the previous model before allocating the next one.
+                worker.close()
+                return worker.enter_context(self.service._spawn_ocr_transport(selection.runtime_id))
+
+            return OcrRunner(self.database, self.scheduler, open_worker(), ocr_view, job_id=self.job_id,
+                renew_transport=open_worker,
+                worker_instance_id=self.worker_instance_id,
+                resource_manifest_relative_path=resource_path,
+                resource_fingerprint=fingerprint,
+                runtime_id=selection.runtime_id,
+                runtime_fingerprint=selection.runtime_fingerprint,
+                binding_path=binding_path,
+                total_vram_bytes=selection.total_vram_bytes,
+                startup_reason=selection.startup_reason).run().status
+
+    def nl(self) -> str:
+        nl = self.config.get("nl")
         if not isinstance(nl, dict):
             raise PipelineError("frozen NL configuration is invalid")
-        writer = NlOverlayWriter(database, layout, view, job_id)
-        moss_mode = nl.get("promptVersion") == "nl-default-prompt-moss-v1"
-        if nl.get("apiEnabled") is not True or (_is_input_txt_nl(config) and not moss_mode):
-            return NlRunner(database, scheduler, _NoExchangeTransport(), view, writer, job_id=job_id,
-                worker_instance_id=worker_instance_id).run()
-        credentials = self._nl_credentials(config, database, job_id=job_id)
-        with self._spawn_transport("nl") as transport:
-            return NlRunner(database, scheduler, transport, view, writer, job_id=job_id,
-                worker_instance_id=worker_instance_id,
+        writer = NlOverlayWriter(self.database, self.view.overlay, self.view, self.job_id)
+        caption = self.config.get("caption")
+        input_mode = caption.get("inputTxtMode") if isinstance(caption, dict) else None
+        if nl.get("apiEnabled") is not True or local_nl_from_txt(
+            self.config.get("schemaVersion"), input_mode, nl.get("promptVersion"),
+        ):
+            return NlRunner(self.database, self.scheduler, _NoExchangeTransport(), self.view, writer, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id).run()
+        if not moss_budget_confirmed(self.database, self.job_id, nl, input_mode):
+            raise PipelineError(MOSS_BUDGET_ERROR)
+        credentials = self.service._nl_credentials(self.config, self.database, job_id=self.job_id)
+        with self.service._spawn_transport("nl") as transport:
+            return NlRunner(self.database, self.scheduler, transport, self.view, writer, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id,
                 credentials=credentials,
-                runtime_revision_provider=lambda: self.pending_nl_api_credentials(job_id),
-                runtime_revision_applied=lambda value: self.mark_nl_api_runtime_applied(job_id, value),
+                runtime_revision_provider=lambda: self.service.pending_nl_api_credentials(self.job_id, database=self.database),
+                runtime_revision_applied=lambda value: self.service.mark_nl_api_runtime_applied(self.job_id, value, database=self.database),
             ).run()
+
+    def count_review(self) -> str:
+        return CountReviewRunner(
+            self.database,
+            self.scheduler,
+            CountReviewOverlayWriter(self.database, self.view.overlay, self.view, self.job_id),
+            job_id=self.job_id,
+            worker_instance_id=self.worker_instance_id,
+        ).run()
+
+    def dropout(self) -> str:
+        resource_path, fingerprint = self.service._selected_resource(self.config, "dropout")
+        with self.service._spawn_transport("dropout") as transport:
+            return PolicyRunner(
+                self.database, self.scheduler, transport, self.view, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id, install_root=self.service.resource_root,
+                resource_manifest_relative_path=resource_path, resource_fingerprint=fingerprint,
+            ).run()
+
+    def token_budget(self) -> str:
+        with self.service._spawn_transport("token_budget") as transport:
+            return TokenBudgetRunner(self.database, self.scheduler, transport, self.view, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id).run()
+
+    def export(self) -> str:
+        with self.service._spawn_transport("export") as transport:
+            return ExportRunner(self.database, self.scheduler, transport, self.view, job_id=self.job_id,
+                worker_instance_id=self.worker_instance_id).run()
+
+
+_RUNNERS = {
+    "caption": _ModuleRun.caption,
+    "classify": _ModuleRun.classify,
+    "replace": _ModuleRun.replace,
+    "ocr": _ModuleRun.ocr,
+    "nl": _ModuleRun.nl,
+    "count_review": _ModuleRun.count_review,
+    "dropout": _ModuleRun.dropout,
+    "token_budget": _ModuleRun.token_budget,
+    "export": _ModuleRun.export,
+}

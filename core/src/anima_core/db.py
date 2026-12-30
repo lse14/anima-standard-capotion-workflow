@@ -56,20 +56,21 @@ class StateDatabase(
         connection = sqlite3.connect(
             target, timeout=30, isolation_level=None, check_same_thread=False,
         )
-        connection.row_factory = sqlite3.Row
-        connection.create_collation("WIN_ORDINAL_NOCASE", _ordinal_nocase)
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=5000")
         try:
+            # Keep connect()'s bounded 30-second busy handler. Publishing a
+            # large repair updates parent hashes and issues in one transaction.
+            connection.row_factory = sqlite3.Row
+            connection.create_collation("WIN_ORDINAL_NOCASE", _ordinal_nocase)
+            connection.execute("PRAGMA foreign_keys=ON")
             migrate(connection)
-        except Exception:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA journal_size_limit=67108864")
+            connection.execute("PRAGMA wal_autocheckpoint=1000")
+            return cls(target, connection)
+        except BaseException:
             connection.close()
             raise
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        connection.execute("PRAGMA journal_size_limit=67108864")
-        connection.execute("PRAGMA wal_autocheckpoint=1000")
-        return cls(target, connection)
 
     @classmethod
     def open_default(cls, *, local_app_data: Path | str | None = None) -> "StateDatabase":
@@ -83,11 +84,12 @@ class StateDatabase(
         self.connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
             yield self.connection
-        except Exception:
-            self.connection.rollback()
-            raise
-        else:
             self.connection.commit()
+        except BaseException:
+            # A deferred constraint or IO failure can surface at commit itself.
+            if self.connection.in_transaction:
+                self.connection.rollback()
+            raise
 
     def record_migration(self, checksum: str, *, version: int = SCHEMA_VERSION) -> None:
         self.connection.execute(

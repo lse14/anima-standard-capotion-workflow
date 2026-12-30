@@ -5,6 +5,8 @@ import json
 import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -183,13 +185,14 @@ class NlPromptPresetStoreTests(unittest.TestCase):
                             self.assertIn(marker, original)
                             resource.write_text(original.replace(marker, "", 1), encoding="utf-8")
                             completed = subprocess.run(
-                                [sys.executable, "-B", "-I", str(script), "--v4-source-root", str(fixture_root), "--install-root", str(Path(temporary) / "install")],
+                                [sys.executable, "-B", "-I", "-X", "utf8", str(script), "--v4-source-root", str(fixture_root), "--install-root", str(Path(temporary) / "install")],
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
-                                text=True,
+                                text=True, encoding="utf-8",
                                 check=False,
                             )
                             self.assertNotEqual(0, completed.returncode, completed.stdout + completed.stderr)
+                            self.assertIn(f"NL v4 fragment {name} lost frozen constraints", completed.stderr)
                             resource.write_text(original, encoding="utf-8")
 
     def test_v1_preset_library_exposes_three_typed_builtins(self) -> None:
@@ -321,6 +324,41 @@ class NlPromptPresetStoreTests(unittest.TestCase):
             stored = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual([_custom_id(0), _custom_id(int("f" * 32, 16))], [item["presetId"] for item in stored["customPresets"]])
             self.assertFalse(path.with_suffix(path.suffix + ".tmp").exists())
+
+    def test_concurrent_preset_creations_both_persist_without_overwriting_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor(2) as pool:
+            path = Path(temporary) / "presets.json"
+            first, second = NlPromptPresetStore(path), NlPromptPresetStore(path)
+            sentinel = path.with_suffix(".json.tmp")
+            sentinel.write_bytes(b"existing")
+            ready, release, started, finished = (threading.Event() for _ in range(4))
+            publish = first._write_records
+
+            def slow_publish(*args):
+                ready.set()
+                self.assertTrue(release.wait(10))
+                publish(*args)
+
+            def create_second():
+                started.set()
+                try:
+                    return second.create(name="Two", prompt_text="two")
+                finally:
+                    finished.set()
+
+            with patch.object(first, "_write_records", side_effect=slow_publish):
+                one = pool.submit(first.create, name="One", prompt_text="one")
+                try:
+                    self.assertTrue(ready.wait(5))
+                    two = pool.submit(create_second)
+                    self.assertTrue(started.wait(5))
+                    finished.wait(0.3)
+                finally:
+                    release.set()
+                for job in (one, two):
+                    preset = job.result(timeout=5)
+                    self.assertEqual(preset, first.get(preset.presetId))
+            self.assertEqual(b"existing", sentinel.read_bytes())
 
     def test_replace_failure_preserves_existing_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -90,6 +90,6 @@ def parse_moss_json(data: bytes) -> dict[str, object]:
 
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=object_pairs, parse_constant=reject_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError, MossSidecarError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise MossSidecarError("MOSS JSON is invalid") from exc
     return validate_moss_json(value)

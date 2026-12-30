@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Callable, Mapping
 
 from .contracts import COUNT_REVIEW_SCHEMA_VERSIONS
 from .count_review_protocol import (
@@ -15,6 +15,7 @@ from .count_review_protocol import (
     initial_count_review_decision,
 )
 from .db import MAX_COUNT_PAGE_SIZE, StateDatabase
+from .db_review_counts import count_review_totals
 
 
 class CountReviewError(RuntimeError):
@@ -127,7 +128,8 @@ class CountReviewService:
         self.database = database
         self.job_id = job_id
 
-    def initialize(self) -> CountReviewInitialization:
+    def initialize(self, *, should_stop: Callable[[], bool] | None = None) -> CountReviewInitialization | None:
+        """Return None if the caller stopped between durable decision pages."""
         inserted = 0
         cursor: int | None = None
         while True:
@@ -148,6 +150,8 @@ class CountReviewService:
                 self.job_id, decisions
             )
             cursor = int(page[-1]["sample_id"])
+            if should_stop and should_stop():
+                return None
         targets = self.database.count_current_review_targets(self.job_id)
         decision_count = self.database.count_current_review_decisions(self.job_id)
         if decision_count != targets:
@@ -175,18 +179,21 @@ class CountReviewService:
         job = self.database.get_job(self.job_id)
         if int(job["config_schema_version"]) not in COUNT_REVIEW_SCHEMA_VERSIONS:
             raise CountReviewError("count review is unavailable for this task")
-        rows = self.database.page_count_review_items(
-            self.job_id,
-            after_sample_id=after_sample_id,
-            status=status,
-            reason=reason,
-            classify_count=classify_count,
-            vlm_count=vlm_count,
-            mismatch_only=mismatch_only,
-            limit=limit,
-        )
+        with self.database.transaction() as connection:
+            rows = self.database.page_count_review_items(
+                self.job_id,
+                after_sample_id=after_sample_id,
+                status=status,
+                reason=reason,
+                classify_count=classify_count,
+                vlm_count=vlm_count,
+                mismatch_only=mismatch_only,
+                limit=limit,
+                include_lookahead=True,
+            )
+            targets, pending = count_review_totals(connection, self.job_id)
         items: list[dict[str, object]] = []
-        for row in rows:
+        for row in rows[:limit]:
             evidence_value = row["evidence_value"]
             if evidence_value not in EVIDENCE_COUNT_VALUES:
                 raise CountReviewError("stored count evidence summary is invalid")
@@ -229,9 +236,9 @@ class CountReviewService:
             })
         return {
             "items": items,
-            "targetCount": self.database.count_current_review_targets(self.job_id),
-            "pendingCount": self.database.count_current_review_decisions(self.job_id, status="pending"),
-            "nextAfterSampleId": int(rows[-1]["sample_id"]) if len(rows) == limit else None,
+            "targetCount": targets,
+            "pendingCount": pending,
+            "nextAfterSampleId": int(rows[limit - 1]["sample_id"]) if len(rows) > limit else None,
         }
 
     def resolve(

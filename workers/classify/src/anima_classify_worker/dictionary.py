@@ -23,7 +23,7 @@ class ClassifyDictionaryError(ValueError):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DictionaryEntry:
     canonical: str
     bucket: str
@@ -57,6 +57,82 @@ class ClassificationProjection:
         }
 
 
+DANBOORU_BUCKETS = frozenset({"character", "series", "appearance", "tags", "environment", "drop"})
+DANBOORU_METHODS = frozenset({
+    "count_rule", "model_category", "site_category", "site_alias_category",
+    "audited_overlay", "general_fallback",
+})
+_E621_FIELDS = frozenset({
+    "tag", "canonical", "aliases", "post_count", "site_category", "bucket", "output", "method", "confidence",
+})
+_DANBOORU_FIELDS = frozenset({"canonical", "bucket", "output", "method"})
+
+
+def _e621_entry(tag: str, raw: object) -> DictionaryEntry:
+    if not isinstance(tag, str) or not tag or not isinstance(raw, Mapping):
+        raise ClassifyDictionaryError("E621 dictionary entry is invalid")
+    if raw.keys() != _E621_FIELDS or raw.get("tag") != tag:
+        raise ClassifyDictionaryError("E621 dictionary entry fields are invalid")
+    canonical = raw.get("canonical")
+    bucket = raw.get("bucket")
+    output = raw.get("output")
+    if (
+        not isinstance(canonical, str)
+        or not canonical
+        or not isinstance(bucket, str)
+        or bucket not in DICTIONARY_BUCKETS
+        or not isinstance(output, str)
+        or not output
+        or any(character in output for character in ",\r\n\x00")
+    ):
+        raise ClassifyDictionaryError("E621 dictionary entry values are invalid")
+    return DictionaryEntry(tag if canonical == tag else canonical, bucket, tag if output == tag else output)
+
+
+def _danbooru_entry(tag: str, raw: object) -> DictionaryEntry:
+    if not isinstance(tag, str) or not tag or not isinstance(raw, Mapping):
+        raise ClassifyDictionaryError("Danbooru dictionary entry is invalid")
+    if raw.keys() != _DANBOORU_FIELDS:
+        raise ClassifyDictionaryError("Danbooru dictionary entry fields are invalid")
+    canonical, bucket, output, method = (
+        raw.get("canonical"), raw.get("bucket"), raw.get("output"), raw.get("method")
+    )
+    if (
+        not isinstance(canonical, str)
+        or not canonical
+        or not isinstance(bucket, str) or bucket not in DANBOORU_BUCKETS
+        or output != tag
+        or not isinstance(method, str) or method not in DANBOORU_METHODS
+        or any(character in tag for character in ",\r\n\x00")
+    ):
+        raise ClassifyDictionaryError("Danbooru dictionary entry values are invalid")
+    if (
+        (method == "count_rule" and bucket != "tags")
+        or (method == "general_fallback" and bucket != "tags")
+        or (method == "audited_overlay" and bucket not in {"appearance", "environment", "tags"})
+    ):
+        raise ClassifyDictionaryError("Danbooru dictionary method and bucket do not match")
+    return DictionaryEntry(tag if canonical == tag else canonical, bucket, tag)
+
+
+def decode_entry(profile: str, tag: str, raw: object) -> DictionaryEntry:
+    """Validate every source field before retaining only what classification uses."""
+    if profile == "e621":
+        return _e621_entry(tag, raw)
+    if profile == "danbooru":
+        return _danbooru_entry(tag, raw)
+    raise ClassifyDictionaryError("unsupported classification profile")
+
+
+def _entries(profile: str, raw_entries: Mapping[str, object]) -> dict[str, DictionaryEntry]:
+    # Direct callers may supply raw JSON. Only the streaming reader has already
+    # constructed DictionaryEntry values, which cannot occur in JSON.
+    return {
+        tag: raw if isinstance(raw, DictionaryEntry) else decode_entry(profile, tag, raw)
+        for tag, raw in raw_entries.items()
+    }
+
+
 class E621Dictionary:
     def __init__(self, payload: Mapping[str, object]) -> None:
         metadata = payload.get("metadata")
@@ -69,27 +145,7 @@ class E621Dictionary:
             or len(raw_entries) != 120_978
         ):
             raise ClassifyDictionaryError("E621 dictionary metadata is invalid")
-        entries: dict[str, DictionaryEntry] = {}
-        for tag, raw in raw_entries.items():
-            if not isinstance(tag, str) or not tag or not isinstance(raw, Mapping):
-                raise ClassifyDictionaryError("E621 dictionary entry is invalid")
-            required = {"tag", "canonical", "aliases", "post_count", "site_category", "bucket", "output", "method", "confidence"}
-            if set(raw) != required or raw.get("tag") != tag:
-                raise ClassifyDictionaryError("E621 dictionary entry fields are invalid")
-            canonical = raw.get("canonical")
-            bucket = raw.get("bucket")
-            output = raw.get("output")
-            if (
-                not isinstance(canonical, str)
-                or not canonical
-                or not isinstance(bucket, str)
-                or bucket not in DICTIONARY_BUCKETS
-                or not isinstance(output, str)
-                or not output
-                or any(character in output for character in ",\r\n\x00")
-            ):
-                raise ClassifyDictionaryError("E621 dictionary entry values are invalid")
-            entries[tag] = DictionaryEntry(canonical=canonical, bucket=bucket, output=output)
+        entries = _entries("e621", raw_entries)
         for entry in entries.values():
             if entry.canonical not in entries:
                 raise ClassifyDictionaryError("E621 dictionary canonical target is missing")
@@ -150,13 +206,6 @@ class E621Dictionary:
         )
 
 
-DANBOORU_BUCKETS = frozenset({"character", "series", "appearance", "tags", "environment", "drop"})
-DANBOORU_METHODS = frozenset({
-    "count_rule", "model_category", "site_category", "site_alias_category",
-    "audited_overlay", "general_fallback",
-})
-
-
 class DanbooruDictionary:
     def __init__(self, payload: Mapping[str, object]) -> None:
         metadata = payload.get("metadata")
@@ -175,37 +224,9 @@ class DanbooruDictionary:
             or metadata["entryCount"] != len(raw_entries)
         ):
             raise ClassifyDictionaryError("Danbooru dictionary metadata is invalid")
-        entries: dict[str, DictionaryEntry] = {}
-        methods: dict[str, str] = {}
-        for tag, raw in raw_entries.items():
-            if not isinstance(tag, str) or not tag or not isinstance(raw, Mapping):
-                raise ClassifyDictionaryError("Danbooru dictionary entry is invalid")
-            if set(raw) != {"canonical", "bucket", "output", "method"}:
-                raise ClassifyDictionaryError("Danbooru dictionary entry fields are invalid")
-            canonical, bucket, output, method = (
-                raw.get("canonical"), raw.get("bucket"), raw.get("output"), raw.get("method")
-            )
-            if (
-                not isinstance(canonical, str)
-                or not canonical
-                or bucket not in DANBOORU_BUCKETS
-                or output != tag
-                or method not in DANBOORU_METHODS
-                or any(character in tag for character in ",\r\n\x00")
-            ):
-                raise ClassifyDictionaryError("Danbooru dictionary entry values are invalid")
-            entries[tag] = DictionaryEntry(canonical, str(bucket), tag)
-            methods[tag] = str(method)
+        entries = _entries("danbooru", raw_entries)
         if any(entry.canonical not in entries for entry in entries.values()):
             raise ClassifyDictionaryError("Danbooru dictionary canonical target is missing")
-        for tag, entry in entries.items():
-            method = methods[tag]
-            if (
-                (method == "count_rule" and entry.bucket != "tags")
-                or (method == "general_fallback" and entry.bucket != "tags")
-                or (method == "audited_overlay" and entry.bucket not in {"appearance", "environment", "tags"})
-            ):
-                raise ClassifyDictionaryError("Danbooru dictionary method and bucket do not match")
         self.entries = entries
 
     def classify(self, tags: list[str]) -> ClassificationProjection:

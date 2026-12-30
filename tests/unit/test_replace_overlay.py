@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "core" / "src"))
 
 from anima_core.contracts import JobConfig
 from anima_core.db import StateDatabase
-from anima_core.overlay import OverlayLayout
+from anima_core.overlay import OverlayError, OverlayLayout
 from anima_core.path_safety import windows_key
 from anima_core.replace_overlay import ReplaceOverlayWriter
 from anima_core.scheduler import BoundedScheduler
@@ -139,6 +139,37 @@ class ReplaceOverlayTests(unittest.TestCase):
                 self.assertEqual("f" * 64, fixture.writer.provenance("sample"))
                 self.assertTrue((fixture.layout.root / "resources" / "replace" / "provenance" / "sample.txt").is_file())
                 self.assertEqual(before, _hashes(fixture.dataset))
+            finally:
+                fixture.close()
+
+    def test_recover_prepared_rebuilds_provenance_from_the_frozen_index(self):
+        for mode, field in (("bundled", "resourceFingerprint"), ("custom", "customIndexSha256")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                fixture = ReplaceOverlayFixture(Path(tmp))
+                try:
+                    fixture.config.replace.update({"indexMode": mode, field: "c" * 64})
+                    fixture.database.connection.execute(
+                        "UPDATE jobs SET config_json=?,config_hash=?",
+                        (json.dumps(fixture.config.to_dict()), fixture.config.config_hash),
+                    )
+                    relative, digest = fixture.write_prepared()
+                    fixture.database.stage_prepared_artifact(
+                        "job-replace-overlay", 1, lease_id=str(fixture.lease.leaseId), relative_path=relative, sha256=digest,
+                    )
+                    fixture.layout.commit_prepared(relative, digest, "sample", ".json")
+                    self.assertEqual(1, fixture.recover().committedPrepared)
+                    self.assertEqual("c" * 64, fixture.writer.provenance("sample"))
+                finally:
+                    fixture.close()
+
+    def test_corrupt_provenance_must_not_trigger_another_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = ReplaceOverlayFixture(Path(tmp))
+            try:
+                for data in (b"x" * 65, b"z" * 64, b"\xff", b""):
+                    fixture.layout.write_resource("replace\\provenance\\sample.txt", data)
+                    with self.assertRaises(OverlayError):
+                        fixture.writer.provenance("sample")
             finally:
                 fixture.close()
 

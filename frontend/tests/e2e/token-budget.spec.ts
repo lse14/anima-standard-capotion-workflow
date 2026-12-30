@@ -6,7 +6,7 @@ test.describe("v10 Token Budget configuration", () => {
 
     await page.locator(".workflow-rail").getByRole("button", { name: /Token Budget/ }).click();
     await expect(page.getByRole("checkbox", { name: "Enable Token Budget" })).toBeChecked();
-    await expect(page.getByLabel("Maximum training tokens", { exact: true })).toHaveValue("512");
+    await expect(page.getByLabel("Maximum training tokens", { exact: true })).toHaveValue("490");
     expect(api.promptRequests).toEqual([]);
   });
 

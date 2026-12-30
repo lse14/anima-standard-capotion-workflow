@@ -9,6 +9,9 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .contracts import utc_now
+from .db_repair_counts import REPAIR_COUNT_SCHEMA
+from .db_review_counts import COUNT_REVIEW_SCHEMA
+from .db_token_review import TOKEN_REVIEW_SCHEMA
 from .path_safety import canonicalize, windows_compare, windows_path_is_within
 
 
@@ -321,12 +324,15 @@ CREATE TABLE IF NOT EXISTS repair_target_issues (
 CREATE INDEX IF NOT EXISTS idx_samples_page ON samples(job_id, sample_id);
 CREATE INDEX IF NOT EXISTS idx_issues_sample_page ON issues(job_id, sample_id, issue_id);
 CREATE INDEX IF NOT EXISTS idx_state_lease ON sample_state(job_id, current_module_id, status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_state_pending
+    ON sample_state(job_id, COALESCE(current_module_id,'caption'), sample_id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_state_activity ON sample_state(job_id, status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_count_observations_status_page ON count_observations(job_id, status, sample_id);
 CREATE INDEX IF NOT EXISTS idx_count_review_status_page ON count_review_decisions(job_id, status, sample_id);
 CREATE INDEX IF NOT EXISTS idx_count_review_count_page ON count_review_decisions(job_id, final_count, sample_id);
 CREATE INDEX IF NOT EXISTS idx_export_artifacts_page ON export_artifacts(job_id, sample_id, kind);
 CREATE INDEX IF NOT EXISTS idx_repair_targets_page ON repair_targets(repair_job_id, sample_id);
-"""
+""" + TOKEN_REVIEW_SCHEMA + COUNT_REVIEW_SCHEMA + REPAIR_COUNT_SCHEMA
 
 
 TERMINAL_JOB_STATUSES = ("succeeded", "succeeded_with_issues", "failed", "discarded", "cancelled_recoverable")
@@ -391,46 +397,70 @@ def _missing_columns(connection: sqlite3.Connection) -> list[str]:
     return missing
 
 
-def migrate(connection: sqlite3.Connection) -> int:
-    """Bring one control-plane database to SCHEMA_VERSION and return it.
-
-    The version is inspected before anything is written, missing tables and
-    missing columns are both repaired, and user_version only advances after the
-    result verifies against SCHEMA_SQL.
-    """
-    current = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if current > SCHEMA_VERSION:
-        raise RuntimeError(f"unsupported database schema version: {current}")
-    if current in {1, 2, 3}:
-        raise RuntimeError(
-            f"legacy state database schema {current} is incompatible; reinitialize the state database"
-        )
-    if current == 0:
-        existing_tables = {
-            str(row[0])
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if existing_tables:
-            raise RuntimeError("unversioned state database is incompatible; reinitialize the state database")
-    checksum = _schema_checksum()
-    recorded = connection.execute(
-        "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
-    ).fetchone() if connection.execute(
+def _schema_is_current(connection: sqlite3.Connection, checksum: str) -> bool:
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != SCHEMA_VERSION:
+        return False
+    if not connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-    ).fetchone() else None
-    if current == SCHEMA_VERSION and recorded is not None and str(recorded[0]) == checksum:
-        return current
-    connection.executescript(SCHEMA_SQL)
-    _add_missing_columns(connection)
-    missing = _missing_columns(connection)
-    if missing:
-        raise RuntimeError("schema migration is incomplete: " + ", ".join(sorted(missing)))
-    connection.execute(
-        """INSERT INTO schema_migrations(version,checksum,applied_at) VALUES (?,?,?)
-           ON CONFLICT(version) DO UPDATE SET checksum=excluded.checksum,applied_at=excluded.applied_at""",
-        (SCHEMA_VERSION, checksum, utc_now()),
-    )
-    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    ).fetchone():
+        return False
+    row = connection.execute(
+        "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
+    ).fetchone()
+    return row is not None and str(row[0]) == checksum
+
+
+def _apply_schema(connection: sqlite3.Connection) -> None:
+    # executescript() commits any open transaction in the embedded runtime.
+    # Execute complete DDL statements individually inside our write transaction.
+    statement = ""
+    for line in SCHEMA_SQL.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError("incomplete state database schema statement")
+
+
+def migrate(connection: sqlite3.Connection) -> int:
+    """Verify and publish one schema atomically. Current readers need no write lock."""
+    checksum = _schema_checksum()
+    if _schema_is_current(connection, checksum):
+        return SCHEMA_VERSION
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        # A second opener may have completed initialization while we waited.
+        if _schema_is_current(connection, checksum):
+            connection.commit()
+            return SCHEMA_VERSION
+        current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if current > SCHEMA_VERSION:
+            raise RuntimeError(f"unsupported database schema version: {current}")
+        if current in {1, 2, 3}:
+            raise RuntimeError(
+                f"legacy state database schema {current} is incompatible; reinitialize the state database"
+            )
+        if current == 0:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                raise RuntimeError("unversioned state database is incompatible; reinitialize the state database")
+        else:
+            # Indexes in SCHEMA_SQL may reference columns added by this version.
+            _add_missing_columns(connection)
+        _apply_schema(connection)
+        missing = _missing_columns(connection)
+        if missing:
+            raise RuntimeError("schema migration is incomplete: " + ", ".join(sorted(missing)))
+        connection.execute(
+            """INSERT INTO schema_migrations(version,checksum,applied_at) VALUES (?,?,?)
+               ON CONFLICT(version) DO UPDATE SET checksum=excluded.checksum,applied_at=excluded.applied_at""",
+            (SCHEMA_VERSION, checksum, utc_now()),
+        )
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
     return SCHEMA_VERSION
 
 

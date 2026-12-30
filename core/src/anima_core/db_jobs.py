@@ -7,12 +7,16 @@ import sqlite3
 import os
 import hashlib
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from typing import Any
 from pathlib import Path
 
-from .annotation_json import parse_annotation_json
+from .annotation_baseline import BaselineMismatch, baseline_decision
+from .file_progress import Report, ignore_progress
+from .path_safety import PathSafetyError, manifest_image_matches
 from .contracts import ProgressEvent, SampleIssue, pipeline_module_ids, utc_now
-from .db_nl_export import archive_nl_for_sample_record
+from .db_nl_export import insert_nl_history, prepare_nl_history_record
+from .db_repair_counts import REPAIR_MODULES, repair_counts, repairable_issue
 from .db_primitives import (
     get_job_row,
     increment_module_counts as increment_module_counts_primitive,
@@ -31,10 +35,11 @@ from .db_schema import (
 )
 
 
-# Oversize OCR issues were recorded as non-retriable before the worker gained
-# in-memory downscaling. They are now safe to target in a repair task without
-# widening repair eligibility for unrelated non-retriable issues.
-REPAIRABLE_LEGACY_OCR_ISSUE_SQL = "(retriable=1 OR (module_id='ocr' AND code='ocr_image_too_large'))"
+# The repair path copies these frozen fields verbatim. Both paths must start
+# with fresh preservation decisions and no inherited execution state.
+MANIFEST_COLUMNS = """sample_id,relative_image_path,annotation_key,source,in_processing_scope,
+                      image_format,image_frame_count,original_txt_state,original_json_state,
+                      image_file_id,image_size,image_mtime_ns,original_txt_sha256,original_json_sha256"""
 
 
 class JobDatabaseMixin:
@@ -59,7 +64,7 @@ class JobDatabaseMixin:
         """Create the independent progress row before an asynchronous scan starts."""
         if type(total_files) is not int or total_files < 0:
             raise ValueError("preflight total_files must be a non-negative integer")
-        with self.transaction(immediate=True):
+        with nullcontext() if self.connection.in_transaction else self.transaction(immediate=True):
             if self.connection.execute("SELECT 1 FROM jobs WHERE job_id=?", (job_id,)).fetchone() is None:
                 raise KeyError(f"job does not exist: {job_id}")
             self.connection.execute(
@@ -111,6 +116,14 @@ class JobDatabaseMixin:
                 raise ValueError("preflight progress counters are invalid")
             if status == "completed" and next_checked != next_total:
                 raise ValueError("completed preflight must check every candidate image")
+            # Pollers must never see a terminal progress row with a stale job state.
+            if previous_status != status:
+                if status == "completed":
+                    self.set_job_status(job_id, "ready")
+                elif status == "cancelled":
+                    self.set_job_status(job_id, "draft")
+                elif status == "failed":
+                    self.set_job_status(job_id, "failed", current_module_id="workspace")
             self.connection.execute(
                 """UPDATE preflight_progress
                    SET status=?,checked_files=?,total_files=?,error=?,summary_json=?,updated_at=?
@@ -205,141 +218,94 @@ class JobDatabaseMixin:
         overwrite_json: bool = False,
         overwrite_txt: bool = False,
         overwrite_count: bool = False,
+        convert_raw_e621: bool = False,
+        verify_manifest: bool = False,
+        report: Report = ignore_progress,
     ) -> dict[str, int]:
-        """Freeze one deterministic preserve/processable decision per sample.
-
-        Only validated, non-empty sibling annotations are eligible.  Invalid
-        bytes remain user data and are reported to their normal runner instead
-        of being treated as missing and silently overwritten.
-        """
+        """Read each baseline once and atomically persist decisions and history per page."""
         if overwrite_mode not in {"incremental", "rebuild"}:
             raise ValueError("invalid overwrite mode")
         job = self.get_job(job_id)
         dataset = Path(str(job["dataset_root"]))
-        rows = list(self.connection.execute(
-            "SELECT sample_id,relative_image_path,in_processing_scope,original_txt_state,original_json_state FROM samples WHERE job_id=? ORDER BY sample_id",
-            (job_id,),
-        ))
+        # The scheduler skips an entire sample. An explicit field override must
+        # not be swallowed by the presence of a different sibling format.
+        incremental = overwrite_mode == "incremental" and not (overwrite_json or overwrite_txt or overwrite_count)
         counts = {"preserved": 0, "processable": 0, "invalid": 0}
-        with self.transaction(immediate=True):
+        total = int(job["sample_count"])
+        checked = 0
+        report("workspace_check", checked, total)
+        cursor = None
+        while rows := self.page_samples(job_id, after_sample_id=cursor, limit=200):
+            changes = []
+            issues = []
+            history = []
             for row in rows:
-                preserve = False
-                reason: str | None = None
-                if overwrite_mode == "incremental" and int(row["in_processing_scope"]):
-                    image = dataset / Path(str(row["relative_image_path"]).replace("\\", os.sep))
-                    # Only replace the final image suffix.  A dotted stem such
-                    # as foo.bar.png maps to foo.bar.json/txt.
-                    txt = image.with_name(image.name.rsplit(".", 1)[0] + ".txt")
-                    js = image.with_name(image.name.rsplit(".", 1)[0] + ".json")
-                    # Explicit field overwrite takes precedence over an
-                    # otherwise preservable sibling.  JSON is checked first
-                    # because it is the canonical structured annotation.
-                    candidates: list[tuple[str, Path, bool]] = [
-                        ("json", js, overwrite_json or overwrite_count),
-                        ("txt", txt, overwrite_txt),
-                    ]
-                    invalid_kind: str | None = None
-                    for kind, path, overwrite in candidates:
-                        if overwrite or not path.is_file():
-                            continue
-                        try:
-                            raw = path.read_bytes()
-                            if not raw:
-                                continue
-                            text = raw.decode("utf-8-sig")
-                            # Whitespace-only files are equivalent to a
-                            # missing annotation and remain processable.
-                            if not text.strip():
-                                continue
-                            if "\x00" in text:
-                                raise ValueError("annotation text is invalid")
-                            if kind == "txt" and len(raw) > 262_144:
-                                raise ValueError("annotation TXT exceeds its limit")
-                            if kind == "json":
-                                # JSON has its own protocol size limit; do not
-                                # classify a large valid JSON as missing.
-                                parsed = json.loads(text)
-                                if not isinstance(parsed, dict):
-                                    raise ValueError("annotation JSON is invalid")
-                            preserve = True
-                            reason = f"existing_{kind}"
-                            break
-                        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
-                            reason = f"invalid_existing_{kind}"
-                            invalid_kind = kind
-                            counts["invalid"] += 1
-                            # A present but malformed annotation is still
-                            # user data.  Freeze it out of mutation and let
-                            # the normal issue/reporting path surface it.
-                            preserve = True
-                            break
-                    # An explicit overwrite must win over every sibling.  The
-                    # scheduler skips a whole sample, so preserving the other
-                    # format here would otherwise swallow overwriteJson or
-                    # overwriteCount and prevent the requested rebuild.
-                    if (overwrite_json or overwrite_txt or overwrite_count) and any(
-                        path.is_file() for _kind, path, _overwrite in candidates
-                    ):
-                        preserve = False
-                        reason = None
-                    if invalid_kind is not None and preserve:
-                        self.upsert_issue(SampleIssue(
-                            issueId=hashlib.sha256(
-                                f"{job_id}\0{row['sample_id']}\0incremental\0{invalid_kind}".encode("utf-8")
-                            ).hexdigest(),
-                            jobId=job_id,
-                            sampleId=int(row["sample_id"]),
-                            relativeImagePath=str(row["relative_image_path"]),
-                            moduleId="workspace",
-                            code="invalid_existing_annotation",
-                            severity="warning",
-                            blocking=False,
-                            retriable=False,
-                            message=f"existing {invalid_kind} annotation is invalid and was preserved",
-                            attempt=0,
-                            repairStartModule="classify",
+                sample_id = int(row["sample_id"])
+                reason = None
+                if verify_manifest:
+                    try:
+                        if not manifest_image_matches(dataset, row):
+                            raise BaselineMismatch(f"{row['relative_image_path']} changed. Run preflight again.")
+                    except (OSError, PathSafetyError) as exc:
+                        raise BaselineMismatch(f"Cannot verify {row['relative_image_path']}. Run preflight again.") from exc
+                if row["in_processing_scope"]:
+                    image = dataset / str(row["relative_image_path"]).replace("\\", os.sep)
+                    reason, nl = baseline_decision(
+                        image, incremental=incremental, convert_raw_e621=convert_raw_e621 and row["source"] == "e621",
+                        expected=row if verify_manifest else None,
+                    )
+                    if nl is not None:
+                        # Hash the image before taking SQLite's writer lock, even
+                        # for rebuilds or jobs with the NL module disabled.
+                        history.append(prepare_nl_history_record(
+                            row, job_id, sample_id, dataset_root=job["dataset_root"],
+                            dataset_root_key=job["dataset_root_key"], source="original_json", text=nl,
                         ))
-                self.connection.execute(
-                    "UPDATE samples SET incremental_preserve=?,incremental_preserve_reason=? WHERE job_id=? AND sample_id=?",
-                    (int(preserve), reason, job_id, int(row["sample_id"])),
-                )
-                if preserve:
-                    counts["preserved"] += 1
-                else:
-                    counts["processable"] += 1
-        # Seed the durable NL archive from every readable baseline JSON. This
-        # happens even when the NL module is disabled or the sample is
-        # incrementally preserved, so Dropout/recovery never depends on the
-        # short-lived job overlay. The archive operation is idempotent.
-        for row in rows:
-            if not int(row["in_processing_scope"]):
-                continue
-            image = dataset / Path(str(row["relative_image_path"]).replace("\\", os.sep))
-            json_path = image.with_name(image.name.rsplit(".", 1)[0] + ".json")
-            try:
-                projection = parse_annotation_json(json_path.read_bytes()) if json_path.is_file() else None
-            except (OSError, ValueError):
-                continue
-            text = projection.get("nl") if isinstance(projection, dict) else None
-            if isinstance(text, str) and text.strip():
-                archive_nl_for_sample_record(
-                    self, job_id, int(row["sample_id"]), source="original_json", text=text,
-                )
+                    if reason and reason.startswith("invalid_existing_"):
+                        kind = reason.removeprefix("invalid_existing_")
+                        counts["invalid"] += 1
+                        issues.append(SampleIssue(
+                            issueId=hashlib.sha256(
+                                f"{job_id}\0{sample_id}\0incremental\0{kind}".encode("utf-8")
+                            ).hexdigest(),
+                            jobId=job_id, sampleId=sample_id, relativeImagePath=str(row["relative_image_path"]),
+                            moduleId="workspace", code="invalid_existing_annotation", severity="warning",
+                            blocking=False, retriable=False,
+                            message=f"existing {kind} annotation is invalid and was preserved",
+                            attempt=0, repairStartModule="classify",
+                        ))
+                preserve = int(reason is not None)
+                if (preserve, reason) != (row["incremental_preserve"], row["incremental_preserve_reason"]):
+                    changes.append((preserve, reason, job_id, sample_id))
+                counts["preserved" if preserve else "processable"] += 1
+            if changes or issues or history:
+                with self.transaction(immediate=True):
+                    self.connection.executemany(
+                        "UPDATE samples SET incremental_preserve=?,incremental_preserve_reason=? WHERE job_id=? AND sample_id=?",
+                        changes,
+                    )
+                    for issue in issues:
+                        self.upsert_issue(issue)
+                    for entry in history:
+                        insert_nl_history(self.connection, **entry)
+            cursor = int(rows[-1]["sample_id"])
+            checked += len(rows)
+            report("workspace_check", checked, total)
+        if verify_manifest and checked != total:
+            raise BaselineMismatch("Manifest sample count changed. Run preflight again.")
         return counts
 
     def _insert_sample_batch(self, batch: list[tuple[Any, ...]]) -> int:
         with self.transaction():
             self.connection.executemany(
-                """INSERT INTO samples(
-                    job_id,sample_id,relative_image_path,annotation_key,source,in_processing_scope,
-                    image_format,image_frame_count,original_txt_state,original_json_state,
-                    image_file_id,image_size,image_mtime_ns,original_txt_sha256,original_json_sha256
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                f"INSERT INTO samples(job_id,{MANIFEST_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 batch,
             )
             self.connection.executemany(
-                "INSERT INTO sample_state(job_id,sample_id,txt_provenance,status,updated_at) VALUES (?,?,?,'pending',?)",
-                [(row[0], row[1], "missing", utc_now()) for row in batch],
+                # Scope is frozen in the manifest. Excluded rows must not stay
+                # at the head of the pending queue for every caption claim.
+                "INSERT INTO sample_state(job_id,sample_id,txt_provenance,status,updated_at) VALUES (?,?,'missing',?,?)",
+                [(row[0], row[1], "pending" if row[5] else "skipped", utc_now()) for row in batch],
             )
         return len(batch)
 
@@ -445,8 +411,19 @@ class JobDatabaseMixin:
             self.connection, job_id, module_id, sample_alias=sample_alias,
         )
 
-    def count_module_samples(self, job_id: str, module_id: str) -> int:
+    def count_module_samples(self, job_id: str, module_id: str, *, skipped: bool = False) -> int:
         clause, parameters = self._repair_target_clause(job_id, module_id)
+        if skipped:
+            # Keep the original failure location. Subsequent active queues
+            # cannot lease it and must still account for it in their total.
+            return int(self.connection.execute(
+                """SELECT COUNT(*) FROM samples AS s JOIN sample_state AS st
+                     ON s.job_id=st.job_id AND s.sample_id=st.sample_id
+                   WHERE s.job_id=? AND s.in_processing_scope=1
+                     AND ((st.status='skipped' AND st.current_module_id=?)
+                       OR (st.status='failed' AND st.current_module_id<>?))""" + clause,
+                (job_id, module_id, module_id, *parameters),
+            ).fetchone()[0])
         return int(self.connection.execute(
             "SELECT COUNT(*) FROM samples AS s WHERE s.job_id=? AND s.in_processing_scope=1" + clause,
             (job_id, *parameters),
@@ -479,6 +456,7 @@ class JobDatabaseMixin:
         after_sample_id: int | None = None,
         after_issue_id: str | None = None,
         limit: int = DEFAULT_PAGE_SIZE,
+        include_lookahead: bool = False,
     ) -> list[sqlite3.Row]:
         """Page sample issues by the full (sample_id, issue_id) ordering keyset.
 
@@ -486,6 +464,8 @@ class JobDatabaseMixin:
         visible; the caller must carry both cursor parts forward.
         """
         limit = self._limit(limit)
+        if include_lookahead:
+            limit += 1
         if after_sample_id is None:
             return list(self.connection.execute(
                 """SELECT * FROM issues WHERE job_id=? AND sample_id IS NOT NULL
@@ -500,9 +480,9 @@ class JobDatabaseMixin:
             ))
         return list(self.connection.execute(
             """SELECT * FROM issues WHERE job_id=?
-                 AND (sample_id>? OR (sample_id=? AND issue_id>?))
+                 AND (sample_id,issue_id)>(?,?)
                ORDER BY sample_id,issue_id LIMIT ?""",
-            (job_id, after_sample_id, after_sample_id, after_issue_id, limit),
+            (job_id, after_sample_id, after_issue_id, limit),
         ))
 
     def count_unresolved_blocking_issues(self, job_id: str, *, exclude_module_id: str | None = None) -> int:
@@ -546,12 +526,11 @@ class JobDatabaseMixin:
     def repair_children(self, parent_job_id: str) -> list[sqlite3.Row]:
         return list(self.connection.execute(
             """SELECT jobs.job_id,jobs.status,jobs.current_module_id,jobs.sample_count,jobs.created_at,jobs.finished_at,
-                      COUNT(repair_targets.sample_id) AS target_count
+                      (SELECT COUNT(*) FROM repair_targets AS t
+                        WHERE t.repair_job_id=repair_jobs.repair_job_id) AS target_count
                  FROM repair_jobs
                  JOIN jobs ON jobs.job_id=repair_jobs.repair_job_id
-                 LEFT JOIN repair_targets ON repair_targets.repair_job_id=repair_jobs.repair_job_id
                 WHERE repair_jobs.parent_job_id=?
-                GROUP BY jobs.job_id,jobs.status,jobs.current_module_id,jobs.sample_count,jobs.created_at,jobs.finished_at
                 ORDER BY jobs.created_at DESC, jobs.job_id DESC""",
             (parent_job_id,),
         ))
@@ -563,63 +542,97 @@ class JobDatabaseMixin:
 
     def repair_candidate_summary(self, parent_job_id: str) -> tuple[int, int]:
         """Return bounded UI counts from current repairable parent issues only."""
-        row = self.connection.execute(
-            """SELECT COUNT(DISTINCT sample_id) AS targets,
-                      COUNT(DISTINCT CASE WHEN repair_start_module IN ('caption','classify','replace','ocr','nl')
-                                          THEN sample_id END) AS reaches_nl
-                 FROM issues
-                WHERE job_id=? AND resolved_at IS NULL AND """ + REPAIRABLE_LEGACY_OCR_ISSUE_SQL + """
-                  AND severity IN ('warning','error') AND sample_id IS NOT NULL
-                  AND repair_start_module IN ('caption','classify','replace','ocr','nl','dropout','token_budget','export')""",
-            (parent_job_id,),
-        ).fetchone()
-        return int(row["targets"]), int(row["reaches_nl"])
+        return repair_counts(self.connection, parent_job_id)
 
     def resolve_repaired_parent_issues(self, repair_job_id: str) -> int:
         """Close fixed issues only after a repair job's directory commit succeeds."""
-        with self.transaction(immediate=True):
+        with nullcontext() if self.connection.in_transaction else self.transaction(immediate=True):
             parent = self.repair_parent_job_id(repair_job_id)
-            if parent is None:
+            if parent is None or self.get_job(repair_job_id)["status"] not in {"succeeded", "succeeded_with_issues"}:
                 return 0
-            linked = list(self.connection.execute(
-                """SELECT parent_issue.issue_id,parent_issue.module_id,parent_issue.code,target.sample_id
-                     FROM repair_target_issues AS link
-                     JOIN issues AS parent_issue ON parent_issue.issue_id=link.parent_issue_id
-                     JOIN repair_targets AS target
-                       ON target.repair_job_id=link.repair_job_id AND target.sample_id=link.sample_id
-                    WHERE link.repair_job_id=? AND parent_issue.resolved_at IS NULL""",
-                (repair_job_id,),
-            ))
+            cursor = (0, "")
             resolved = 0
-            for row in linked:
-                current = self.connection.execute(
-                    """SELECT severity,blocking,retriable,repair_start_module,message,field_errors_json
-                         FROM issues WHERE job_id=? AND sample_id=? AND module_id=? AND code=?
-                           AND resolved_at IS NULL""",
-                    (repair_job_id, row["sample_id"], row["module_id"], row["code"]),
-                ).fetchone()
-                if current is None:
-                    self.resolve_issue(str(row["issue_id"]))
-                    resolved += 1
-                    continue
-                self.connection.execute(
+            while True:
+                rows = list(self.connection.execute(
+                    """SELECT link.sample_id,link.parent_issue_id,original.rowid AS original_row,current.severity,current.blocking,
+                              current.retriable,current.repair_start_module,current.message,current.field_errors_json
+                         FROM repair_target_issues AS link
+                         JOIN issues AS original ON original.issue_id=link.parent_issue_id
+                         LEFT JOIN issues AS current ON current.job_id=link.repair_job_id
+                           AND current.sample_id=link.sample_id AND current.module_id=original.module_id
+                           AND current.code=original.code AND current.resolved_at IS NULL
+                        WHERE link.repair_job_id=? AND (link.sample_id,link.parent_issue_id)>(?,?)
+                          AND original.job_id=? AND original.resolved_at IS NULL
+                          AND EXISTS (
+                              SELECT 1 FROM sample_state AS st
+                              JOIN export_artifacts AS artifact
+                                ON artifact.job_id=st.job_id AND artifact.sample_id=st.sample_id
+                              WHERE st.job_id=link.repair_job_id AND st.sample_id=link.sample_id
+                                AND st.current_module_id='export' AND st.status='completed'
+                          )
+                        ORDER BY link.sample_id,link.parent_issue_id LIMIT 250""",
+                    (repair_job_id, *cursor, parent),
+                ))
+                if not rows:
+                    return resolved
+                now = utc_now()
+                # Only rows with a published artifact can close a parent issue.
+                # Batch them by the row IDs read in this same write transaction.
+                fixed = [row["original_row"] for row in rows if row["severity"] is None]
+                if fixed:
+                    placeholders = ",".join("?" for _ in fixed)
+                    resolved += self.connection.execute(
+                        f"UPDATE issues SET resolved_at=?,updated_at=? WHERE rowid IN ({placeholders})",
+                        (now, now, *fixed),
+                    ).rowcount
+                self.connection.executemany(
                     """UPDATE issues SET severity=?,blocking=?,retriable=?,repair_start_module=?,message=?,
-                           field_errors_json=?,attempt=attempt+1,resolved_at=NULL,updated_at=? WHERE issue_id=?""",
+                           field_errors_json=?,attempt=attempt+1,resolved_at=NULL,updated_at=? WHERE rowid=?""",
                     (
-                        current["severity"], current["blocking"], current["retriable"], current["repair_start_module"],
-                        current["message"], current["field_errors_json"], utc_now(), row["issue_id"],
+                        (row["severity"], row["blocking"], row["retriable"], row["repair_start_module"],
+                         row["message"], row["field_errors_json"], now, row["original_row"])
+                        for row in rows if row["severity"] is not None
                     ),
                 )
-            return resolved
+                cursor = (int(rows[-1]["sample_id"]), str(rows[-1]["parent_issue_id"]))
 
     def update_repair_parent_baselines(
         self,
         repair_job_id: str,
-        fingerprints: Mapping[int, tuple[str | None, str | None]],
+        fingerprints: Mapping[int, tuple[str | None, str | None]] | None = None,
     ) -> int:
         """Advance parent baselines for annotations committed by a child repair."""
         parent = self.repair_parent_job_id(repair_job_id)
-        if parent is None or not fingerprints:
+        if parent is None:
+            return 0
+        if fingerprints is None:
+            # Only trust verified artifacts that actually reached the directory swap.
+            # Reading the live dataset here could bless an unrelated post-commit edit.
+            if self.get_job(repair_job_id)["status"] not in {"succeeded", "succeeded_with_issues"}:
+                return 0
+            result = self.connection.execute(
+                """UPDATE samples
+                      SET original_txt_sha256=applied.txt, original_json_sha256=applied.json_hash,
+                          original_txt_state=CASE WHEN applied.txt IS NULL THEN 'missing_or_blank' ELSE 'nonblank' END,
+                          original_json_state=CASE WHEN applied.json_hash IS NULL THEN 'missing_or_blank' ELSE 'nonblank' END
+                     FROM (
+                        SELECT original.sample_id AS parent_sample_id,
+                               MAX(CASE WHEN artifact.kind='txt' THEN artifact.sha256 END) AS txt,
+                               MAX(CASE WHEN artifact.kind='json' THEN artifact.sha256 END) AS json_hash
+                          FROM repair_target_issues AS link
+                          JOIN issues AS original ON original.issue_id=link.parent_issue_id
+                          JOIN sample_state AS st ON st.job_id=link.repair_job_id AND st.sample_id=link.sample_id
+                          JOIN export_artifacts AS artifact ON artifact.job_id=link.repair_job_id
+                              AND artifact.sample_id=link.sample_id
+                         WHERE link.repair_job_id=? AND original.job_id=?
+                           AND st.current_module_id='export' AND st.status='completed'
+                         GROUP BY original.sample_id
+                     ) AS applied
+                    WHERE samples.job_id=? AND samples.sample_id=applied.parent_sample_id""",
+                (repair_job_id, parent, parent),
+            )
+            return result.rowcount
+        if not fingerprints:
             return 0
         updated = 0
         with self.transaction(immediate=True):
@@ -667,8 +680,7 @@ class JobDatabaseMixin:
             pipeline_order = pipeline_module_ids(int(repair_job["config_schema_version"]))
         except ValueError as exc:
             raise ValueError("repair task configuration schema is invalid") from exc
-        eligible_set = {"caption", "classify", "replace", "ocr", "nl", "dropout", "token_budget", "export"}
-        repair_order = tuple(module_id for module_id in pipeline_order if module_id in eligible_set)
+        repair_order = tuple(module_id for module_id in pipeline_order if module_id in REPAIR_MODULES)
         rank_sql = "CASE parent_issue.repair_start_module " + " ".join(
             f"WHEN ? THEN {rank}" for rank, _ in enumerate(repair_order)
         ) + " END"
@@ -682,15 +694,15 @@ class JobDatabaseMixin:
             """SELECT repair_sample.sample_id AS repair_sample_id,parent_issue.sample_id AS parent_sample_id,
                        MIN(""" + rank_sql + """
                        ) AS start_rank
-                 FROM issues AS parent_issue
-                 JOIN samples AS parent_sample ON parent_sample.job_id=parent_issue.job_id
+                 FROM issues AS parent_issue INDEXED BY idx_issues_sample_page
+                 CROSS JOIN samples AS parent_sample ON parent_sample.job_id=parent_issue.job_id
                    AND parent_sample.sample_id=parent_issue.sample_id
-                 JOIN samples AS repair_sample ON repair_sample.job_id=?
+                 CROSS JOIN samples AS repair_sample ON repair_sample.job_id=?
+                   AND repair_sample.annotation_key=parent_sample.annotation_key
                    AND repair_sample.relative_image_path=parent_sample.relative_image_path
-                 WHERE parent_issue.job_id=? AND parent_issue.resolved_at IS NULL AND """ + REPAIRABLE_LEGACY_OCR_ISSUE_SQL.replace("module_id", "parent_issue.module_id").replace("code", "parent_issue.code").replace("retriable", "parent_issue.retriable") + """
-                   AND parent_issue.severity IN ('warning','error') AND parent_issue.sample_id IS NOT NULL
+                 WHERE parent_issue.job_id=? AND parent_issue.sample_id IS NOT NULL AND """ + repairable_issue("parent_issue") + """
                    AND parent_issue.repair_start_module IN (""" + eligible_sql + ")"
-            + predicate + " GROUP BY repair_sample.sample_id,parent_issue.sample_id ORDER BY parent_issue.sample_id LIMIT ?",
+            + predicate + " GROUP BY parent_issue.sample_id ORDER BY parent_issue.sample_id LIMIT ?",
             params,
         ))
         if not rows:
@@ -706,11 +718,11 @@ class JobDatabaseMixin:
                 ],
             )
             placeholders = ",".join("?" for _ in parent_sample_ids)
+            # The IN list excludes nulls. An extra IS NOT NULL can turn the
+            # indexed point lookups into a scan of every problem in the task.
             issue_rows = self.connection.execute(
-                """SELECT sample_id,issue_id FROM issues WHERE job_id=? AND resolved_at IS NULL AND """ + REPAIRABLE_LEGACY_OCR_ISSUE_SQL + """
-                   AND severity IN ('warning','error')
-                   AND repair_start_module IN ('caption','classify','replace','ocr','nl','dropout','token_budget','export')
-                   AND sample_id IN (""" + placeholders + ")",
+                "SELECT sample_id,issue_id FROM issues WHERE job_id=? AND " + repairable_issue()
+                + " AND sample_id IN (" + placeholders + ")",
                 (parent_job_id, *parent_sample_ids),
             )
             repair_by_parent = dict(zip(parent_sample_ids, sample_ids, strict=True))
@@ -729,21 +741,26 @@ class JobDatabaseMixin:
         limit = self._limit(limit)
         if after_job_id is None:
             return list(self.connection.execute(
-                """SELECT job_id,overlay_root,status,resume_status,current_module_id FROM jobs
+                """SELECT job_id,overlay_root,dataset_root,status,resume_status,current_module_id FROM jobs
                    WHERE overlay_root IS NOT NULL ORDER BY job_id LIMIT ?""", (limit,),
             ))
         return list(self.connection.execute(
-            """SELECT job_id,overlay_root,status,resume_status,current_module_id FROM jobs
+            """SELECT job_id,overlay_root,dataset_root,status,resume_status,current_module_id FROM jobs
                WHERE overlay_root IS NOT NULL AND job_id>? ORDER BY job_id LIMIT ?""",
             (after_job_id, limit),
         ))
 
-    def page_active_jobs(self, *, after_job_id: str | None = None, limit: int = DEFAULT_PAGE_SIZE) -> list[sqlite3.Row]:
+    def page_active_jobs(
+        self, *, after_job_id: str | None = None, limit: int = DEFAULT_PAGE_SIZE,
+        include_cancelling: bool = False,
+    ) -> list[sqlite3.Row]:
         """Keyset page of jobs a crashed backend could have left mid-flight."""
         limit = self._limit(limit)
-        placeholders = ",".join("?" for _ in NON_INTERRUPTIBLE_JOB_STATUSES)
+        excluded = [status for status in NON_INTERRUPTIBLE_JOB_STATUSES
+                    if not include_cancelling or status != "cancelling"]
+        placeholders = ",".join("?" for _ in excluded)
         predicate = "" if after_job_id is None else " AND job_id>?"
-        parameters: list[Any] = [*NON_INTERRUPTIBLE_JOB_STATUSES]
+        parameters: list[Any] = list(excluded)
         if after_job_id is not None:
             parameters.append(after_job_id)
         parameters.append(limit)
@@ -757,13 +774,18 @@ class JobDatabaseMixin:
         """Drop claims left by successful jobs; recoverable tasks retain ownership."""
         result = self.connection.execute(
             """DELETE FROM dataset_claims WHERE job_id IN (
-                    SELECT job_id FROM jobs WHERE status IN ('succeeded','succeeded_with_issues'))""",
+                    SELECT job_id FROM jobs WHERE status IN ('succeeded','succeeded_with_issues')
+                      AND (commit_journal_path IS NULL OR overlay_root IS NOT NULL))""",
         )
         return result.rowcount
 
     def release_dataset_claim(self, job_id: str) -> None:
         """Release one job's dataset claim without depending on in-process locks."""
-        self.connection.execute("DELETE FROM dataset_claims WHERE job_id=?", (job_id,))
+        self.connection.execute(
+            """DELETE FROM dataset_claims WHERE job_id=? AND NOT EXISTS (
+                   SELECT 1 FROM jobs WHERE job_id=? AND overlay_root IS NULL AND commit_journal_path IS NOT NULL
+               )""", (job_id, job_id),
+        )
 
     def clear_workspace_metadata(self, job_id: str) -> None:
         """Forget an overlay that no longer exists so recovery stops revisiting it."""

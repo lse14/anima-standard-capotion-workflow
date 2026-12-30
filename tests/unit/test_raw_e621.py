@@ -25,6 +25,11 @@ def _raw_json(**overrides: object) -> bytes:
 
 
 class RawE621AnnotationTests(unittest.TestCase):
+    def test_unpaired_surrogate_is_an_individual_raw_annotation_issue(self):
+        raw = _raw_json(general=["placeholder"]).replace(b"placeholder", br"\ud800")
+        with self.assertRaises(RawE621JsonError):
+            parse_raw_e621_annotation(raw)
+
     def test_parses_exact_groups_and_builds_classify_tags(self) -> None:
         annotation = parse_raw_e621_annotation(_raw_json(
             artist=["kannos"],

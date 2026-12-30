@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections import Counter
 from typing import Protocol
 
-from .classify_overlay import ClassifyJsonError, parse_annotation_json
+from .annotation_json import ClassifyJsonError, parse_annotation_json
+from .annotation_publication import publish_annotations
 from .contracts import CURRENT_JOB_CONFIG_SCHEMA_VERSION, SampleIssue, WorkLease, sha256_json
 from .db import StateDatabase
 from .overlay import WorkingAnnotationView
@@ -15,13 +17,14 @@ from .replace_protocol import (
     ReplaceProcessRequestV1,
     ReplaceProcessResultV1,
     ReplaceProtocolError,
+    ReplaceWorkItemV1,
     validate_replace_outcomes,
 )
 from .replace_resource import ReplaceResourceError, load_replace_resource_from_install
 from .custom_replace_index import CustomReplaceIndexError, verify_frozen_custom_replace_index
-from .scheduler import BoundedScheduler, SchedulerError
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
 from .stdio_transport import StdioJsonlTransportError
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .worker_protocol import MAX_FRAME_BYTES, ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 RUNTIME_ID = "replace-e621"
@@ -163,6 +166,50 @@ class ReplaceRunner:
             code="replace_json_invalid", severity="error", blocking=True, retriable=False, message=message[:1024], attempt=lease.attempt,
         ))
 
+    def _inputs(
+        self, active: list[WorkLease], fingerprint: str, dataset_provenance: DatasetReplaceProvenance,
+    ):
+        for lease in active[:]:
+            job = self.database.get_job(self.job_id)
+            if job["status"] in QUEUE_STOP_STATUSES:
+                return
+            row = self.database.get_leased_sample(self.job_id, "replace", lease.sampleId, lease_id=str(lease.leaseId), worker_instance_id=self.worker_instance_id)
+            if self.writer.provenance(str(row["annotation_key"])) == fingerprint:
+                self._diagnostic("replace_already_applied", 1)
+                self.scheduler.complete(lease)
+                active.remove(lease)
+                continue
+            try:
+                raw_json = self.view.read(str(row["annotation_key"]), ".json")
+                projection = parse_annotation_json(raw_json)
+                if projection is None:
+                    raise ClassifyJsonError("working JSON is missing or blank")
+                item = ReplaceWorkItemV1.from_dict({
+                    "schemaVersion": 1, "sampleId": lease.sampleId, "leaseId": lease.leaseId,
+                    "source": "e621", "relativeImagePath": row["relative_image_path"],
+                    "projection": projection,
+                })
+                size = encoded_item_bytes(item.to_dict())
+                if size > MAX_FRAME_BYTES - 1024:
+                    raise ClassifyJsonError("replacement input exceeds the worker frame limit")
+            except (ClassifyJsonError, ReplaceProtocolError) as exc:
+                self._fail_input(lease, row, str(exc))
+                active.remove(lease)
+                continue
+            assert raw_json is not None
+            if dataset_provenance.matches(
+                str(row["annotation_key"]), fingerprint, hashlib.sha256(raw_json).hexdigest(),
+            ):
+                try:
+                    self.writer.mark_provenance(str(row["annotation_key"]), fingerprint)
+                except Exception as exc:
+                    raise self._fatal("replace_result_persistence_failed", "replace provenance persistence failed") from exc
+                self._diagnostic("replace_already_applied", 1)
+                self.scheduler.complete(lease)
+                active.remove(lease)
+                continue
+            yield size, (lease, row, item)
+
     def run(self) -> str:
         config_hash, dataset_root, replace = self._config()
         active: list[WorkLease] = []
@@ -173,102 +220,62 @@ class ReplaceRunner:
             fingerprint = str(self.resource_fingerprint if replace["indexMode"] == "bundled" else self.custom_index_sha256)
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return str(job["status"])
                 if job["status"] != "running" or job["current_module_id"] != "replace":
                     raise self._fatal("replace_protocol_violation", "replace module is not active")
                 active = self.scheduler.claim_batch(self.job_id, "replace", self.worker_instance_id, config_hash)
                 if not active:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return stopped
                     if self.database.count_module_unsettled(self.job_id, "replace"):
                         raise self._fatal("replace_protocol_violation", "replace has unsettled but unclaimable work")
                     summary = self.database.module_summary(self.job_id, "replace")
                     return self.scheduler.finish_module(self.job_id, "replace", with_issues=int(summary["issue_count"]) > 0)
-                pending: list[tuple[WorkLease, object, dict[str, object]]] = []
-                for lease in active[:]:
+                for pending in sized_batches(self._inputs(active, fingerprint, dataset_provenance)):
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
-                        for pending in active:
-                            self.scheduler.release_unstarted(pending)
+                    if job["status"] in QUEUE_STOP_STATUSES:
+                        for lease in active:
+                            self.scheduler.release_unstarted(lease)
                         active = []
                         return str(job["status"])
-                    row = self.database.get_leased_sample(self.job_id, "replace", lease.sampleId, lease_id=str(lease.leaseId), worker_instance_id=self.worker_instance_id)
-                    if self.writer.provenance(str(row["annotation_key"])) == fingerprint:
-                        self._diagnostic("replace_already_applied", 1)
-                        self.scheduler.complete(lease)
-                        active.remove(lease)
-                        continue
-                    try:
-                        raw_json = self.view.read(str(row["annotation_key"]), ".json")
-                        projection = parse_annotation_json(raw_json)
-                        if projection is None:
-                            raise ClassifyJsonError("working JSON is missing or blank")
-                    except ClassifyJsonError as exc:
-                        self._fail_input(lease, row, str(exc))
-                        active.remove(lease)
-                        continue
-                    assert raw_json is not None
-                    if dataset_provenance.matches(
-                        str(row["annotation_key"]), fingerprint, hashlib.sha256(raw_json).hexdigest(),
+                    if job["status"] != "running" or job["current_module_id"] != "replace":
+                        raise self._fatal("replace_protocol_violation", "replace module state changed before worker request")
+                    self.scheduler.heartbeat(
+                        self.job_id,
+                        self.worker_instance_id,
+                        [str(lease.leaseId) for lease in active if lease.leaseId],
+                    )
+                    if not self._hello_done:
+                        self._hello(config_hash, replace)
+                    request = ReplaceProcessRequestV1(tuple(item for _, _, item in pending))
+                    outcomes = validate_replace_outcomes(
+                        ReplaceProcessResultV1.from_dict(self._exchange("process_batch", request.to_dict(), config_hash)),
+                        request.items,
+                    )
+                    writes = []
+                    totals: Counter[str] = Counter()
+                    for (lease, row, _), (outcome, output_projection, counts, message) in zip(
+                        pending, outcomes, strict=True
                     ):
-                        try:
-                            self.writer.mark_provenance(str(row["annotation_key"]), fingerprint)
-                        except Exception as exc:
-                            raise self._fatal("replace_result_persistence_failed", "replace provenance persistence failed") from exc
-                        self._diagnostic("replace_already_applied", 1)
-                        self.scheduler.complete(lease)
-                        active.remove(lease)
-                        continue
-                    pending.append((lease, row, projection))
-                if not pending:
-                    continue
-                job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
-                    for lease in active:
-                        self.scheduler.release_unstarted(lease)
-                    active = []
-                    return str(job["status"])
-                if job["status"] != "running" or job["current_module_id"] != "replace":
-                    raise self._fatal("replace_protocol_violation", "replace module state changed before worker request")
-                self.scheduler.heartbeat(
-                    self.job_id,
-                    self.worker_instance_id,
-                    [str(lease.leaseId) for lease in active if lease.leaseId],
-                )
-                if not self._hello_done:
-                    self._hello(config_hash, replace)
-                request = ReplaceProcessRequestV1.from_dict({
-                    "schemaVersion": 1,
-                    "payloadType": "replace_process_request",
-                    "items": [{
-                        "schemaVersion": 1,
-                        "sampleId": lease.sampleId,
-                        "leaseId": lease.leaseId,
-                        "source": "e621",
-                        "relativeImagePath": row["relative_image_path"],
-                        "projection": projection,
-                    } for lease, row, projection in pending],
-                })
-                outcomes = validate_replace_outcomes(
-                    ReplaceProcessResultV1.from_dict(self._exchange("process_batch", request.to_dict(), config_hash)),
-                    request.items,
-                )
-                for (lease, row, _), (outcome, output_projection, counts, message) in zip(
-                    pending, outcomes, strict=True
-                ):
-                    if outcome == "issue":
-                        self._fail_input(lease, row, str(message))
-                    else:
-                        try:
-                            self.writer.write(sample_id=lease.sampleId, lease_id=str(lease.leaseId), annotation_key=str(row["annotation_key"]), projection=output_projection or {}, provenance=fingerprint)
-                            for key, code in (
-                                ("passthrough", "replace_passthrough"), ("replaced", "replace_replaced"),
-                                ("dropped", "replace_dropped"), ("keepRewritten", "replace_keep_rewritten"),
-                            ):
-                                self._diagnostic(code, counts[key])
-                            self.scheduler.complete(lease)
-                        except Exception as exc:
-                            raise self._fatal("replace_result_persistence_failed", "replace overlay persistence failed") from exc
-                    active.remove(lease)
+                        if outcome == "issue":
+                            self._fail_input(lease, row, str(message))
+                            active.remove(lease)
+                        else:
+                            writes.append(self.writer.plan_write(
+                                lease, str(row["annotation_key"]), output_projection or {}, fingerprint,
+                            ))
+                            totals.update(counts)
+                    publish_annotations(self.scheduler, self.writer.layout, writes, settled=active.remove)
+                    for key, code in (
+                        ("passthrough", "replace_passthrough"), ("replaced", "replace_replaced"),
+                        ("dropped", "replace_dropped"), ("keepRewritten", "replace_keep_rewritten"),
+                    ):
+                        self._diagnostic(code, totals[key])
+                # Reading can stop before yielding a valid item on pause.
+                for lease in active:
+                    self.scheduler.release_unstarted(lease)
+                active = []
         except (ReplaceRunnerError, ReplaceProtocolError, ReplaceProvenanceError, SchedulerError, ProtocolError) as exc:
             for lease in active:
                 self.scheduler.release_unstarted(lease)

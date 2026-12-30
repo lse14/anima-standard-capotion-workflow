@@ -62,13 +62,14 @@ function expectedE621Draft(sourceRoot: string, systemPrompt: string): Record<str
       lengthSeed: "anima-nl-length-v1",
       apiProfileId: "default",
       apiPolicy: { maxRequestsPerMinute: 60, backupEnabled: false },
+      artistInjection: { enabled: false },
     },
     countReview: { enabled: true, protocolVersion: "count-review-v1" },
     dropout: {
       enabled: false,
       policyVersion: "dataset-batch-policy-v1",
       seed: "anima-policy-default-v1",
-      artist: { enabled: true, dropoutProbability: 0 },
+      artist: { enabled: true, dropoutProbability: 0, addAtPrefix: true },
       quality: {
         enabled: true,
         dropoutProbability: 0,
@@ -89,9 +90,36 @@ function expectedE621Draft(sourceRoot: string, systemPrompt: string): Record<str
 }
 
 test.describe("workflow characterization", () => {
+  test("all nine batch edits survive navigation and reach the matching v10 key", async ({ page, api }) => {
+    await openApp(page, { language: "en" });
+    await page.getByRole("textbox", { name: "Source dataset", exact: true }).fill("E:\\datasets\\batch-fields");
+    const controls: Array<[RegExp, string, string, number]> = [
+      [/Caption/, "caption", "caption", 6], [/Classify/, "classify", "classify", 98],
+      [/Replace/, "replace", "replace", 87], [/OCR/, "ocr", "ocr", 2], [/NL/, "nl", "nl", 7],
+      [/Count Review/, "count-review", "countReview", 65], [/Dropout/, "dropout", "dropout", 3],
+      [/Token Budget/, "token-budget", "tokenBudget", 76], [/Export/, "export", "export", 210],
+    ];
+    const values: Record<string, number> = {};
+    for (const [title, id, field, value] of controls) {
+      await page.locator(".workflow-rail").getByRole("button", { name: title }).click();
+      if (field === "ocr") await page.locator("#ocr-enabled").check();
+      if (field === "dropout") await page.locator("#policy-enabled").check();
+      if (field === "tokenBudget") await page.locator("#token-budget-enabled").check();
+      const input = page.locator("#" + id + "-batch-size");
+      await input.fill(String(value));
+      await expect(input).toHaveValue(String(value));
+      values[field] = value;
+    }
+    await openPrecheck(page);
+    await page.getByRole("button", { name: "Preflight", exact: true }).click();
+    const requests = () => mutationsFor(api, "POST", "/api/jobs/preflight");
+    await expect.poll(() => requests().length).toBe(1);
+    expect(requests()[0].body).toMatchObject({ config: { schemaVersion: 10, moduleBatchSize: values } });
+  });
+
   test("exposes v10 batch controls and the default NL-newline layout", async ({ page }) => {
     await openApp(page, { language: "en" });
-    await expect(page.getByRole("button", { name: "Recommend from device", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Recommend batch sizes based on device", exact: true })).toBeVisible();
     const moduleControls: Array<[RegExp, string]> = [
       [/Caption/, "caption-batch-size"], [/Classify/, "classify-batch-size"], [/Replace/, "replace-batch-size"],
       [/OCR/, "ocr-batch-size"], [/NL/, "nl-batch-size"], [/Count Review/, "count-review-batch-size"],
@@ -255,7 +283,7 @@ test.describe("workflow characterization", () => {
 
   test("fills module recommendations once, keeps manual overrides, and protects values on probe failure", async ({ page, api }) => {
     await openApp(page, { language: "en" });
-    const recommend = page.getByRole("button", { name: "Recommend from device", exact: true });
+    const recommend = page.getByRole("button", { name: "Recommend batch sizes based on device", exact: true });
     await recommend.click();
     await expect.poll(() => api.recommendationRequests).toBe(1);
     await page.locator(".workflow-rail").getByRole("button", { name: /Caption/ }).click();
@@ -293,7 +321,11 @@ test.describe("workflow characterization", () => {
     await expect(page.locator("#caption-batch-size")).toBeDisabled();
     await page.locator(".workflow-rail").getByRole("button", { name: /Export/ }).click();
     await expect(page.locator("#export-batch-size")).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Recommend from device", exact: true })).toBeDisabled();
+    const recommend = page.getByRole("button", { name: "Recommend batch sizes based on device", exact: true });
+    await expect(recommend).toHaveCount(0);
+    await page.locator("[data-module-scope]").getByRole("button", { name: "Return to draft" }).click();
+    await expect(recommend).toBeEnabled();
+    await expect(page.locator("#export-batch-size")).toBeEnabled();
   });
 
   test("keeps the E621 Draft shape through preflight, workspace confirmation, and start", async ({ page, api }) => {

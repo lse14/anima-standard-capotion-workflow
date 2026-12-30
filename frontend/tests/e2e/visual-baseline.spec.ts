@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 
 import { expect, makeSnapshot, openApp, setJobSnapshot, test } from "./mockApi";
 
-const outputDirectory = resolve(__dirname, "../../../output/playwright");
+const outputDirectory = process.env.ANIMA_E2E_SCREENSHOTS ?? resolve(__dirname, "../../../output/playwright");
 
 function screenshotPath(name: string): string {
   mkdirSync(outputDirectory, { recursive: true });

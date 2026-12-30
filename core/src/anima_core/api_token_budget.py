@@ -7,7 +7,8 @@ from fastapi import APIRouter, Query
 from .api_context import ControlPlaneContext, bad_request, conflict, not_found
 from .api_models import _TokenBudgetApplyBody, _TokenBudgetRecountBody, _TokenBudgetRewriteShortBody
 from .db import DEFAULT_PAGE_SIZE, StateDatabase
-from .contracts import NL_MOSS_PROMPT_VERSION, NL_MOSS_RESPONSE_PROTOCOL
+from .contracts import sha256_json
+from .credentials import CredentialStoreError
 from .token_budget_review import (
     IsolatedTokenBudgetCounter,
     TokenBudgetReviewConflictError,
@@ -15,7 +16,7 @@ from .token_budget_review import (
     TokenBudgetReviewService,
 )
 from .nl_protocol import NlOutcomeV1, parse_outcomes
-from .nl_runner import DEFAULT_POLICY, WORKER_POLICY_KEYS
+from .nl_runtime import WORKER_POLICY_KEYS, request_policy, resolve_credentials
 from .pipeline import PipelineError
 from .stdio_transport import StdioJsonlTransport, StdioJsonlTransportError
 from .worker_protocol import ProtocolEnvelopeV1
@@ -40,24 +41,25 @@ class _IsolatedShortRewriter:
         try:
             config = json.loads(str(job["config_json"]))
             nl = config["nl"]
-            profile_id = nl.get("apiProfileId", "default")
-            profile = next(value for value in self.context.profile_store.load_all() if value.profileId == profile_id)
-            api_key = self.context.credential_store.load(profile.apiCredentialRef)
-            configured_policy = nl.get("apiPolicy", {})
-            if not isinstance(configured_policy, dict):
-                raise ValueError("NL API policy is invalid")
-            policy = {key: configured_policy.get(key, default) for key, default in DEFAULT_POLICY.items()}
-            if type(policy["maxHttpAttempts"]) is not int or policy["maxHttpAttempts"] < 1:
-                raise ValueError("NL HTTP attempt budget is invalid")
+            if not isinstance(nl, dict) or sha256_json(config) != job["config_hash"]:
+                raise ValueError("NL task configuration has changed")
             if not isinstance(nl.get("systemPrompt"), str):
                 raise ValueError("NL supplement is invalid")
             prompt_version = nl.get("promptVersion", "nl-default-prompt-v4")
-            response_protocol = NL_MOSS_RESPONSE_PROTOCOL if prompt_version == NL_MOSS_PROMPT_VERSION else "nl-count-v2"
-            if prompt_version not in {"nl-default-prompt-v4", NL_MOSS_PROMPT_VERSION}:
-                raise ValueError("NL prompt version is invalid")
-        except (KeyError, StopIteration, TypeError, ValueError, json.JSONDecodeError) as exc:
+            if prompt_version != "nl-default-prompt-v4":
+                raise ValueError("short rewrite requires a standard NL caption")
+            response_protocol = "nl-count-v2"
+            profile = resolve_credentials(
+                nl, self.database.get_runtime_evidence(self.job_id),
+                profiles=self.context.profile_store, store=self.context.credential_store,
+            )
+            policy = request_policy(
+                nl.get("apiPolicy", {}), overrides=profile.requestPolicy,
+                batch_size=config.get("moduleBatchSize", {}).get("nl", 3), sample_count=int(job["sample_count"]),
+            )
+        except (CredentialStoreError, KeyError, AttributeError, TypeError, ValueError, RecursionError) as exc:
             raise RuntimeError("NL profile or frozen policy is unavailable") from exc
-        allowance = min(160, max(1, int(policy["maxHttpAttempts"])))
+        allowance = min(5, int(policy["maxHttpAttempts"]))
         if http_attempt_allowance is not None:
             if type(http_attempt_allowance) is not int or not 1 <= http_attempt_allowance <= 5:
                 raise RuntimeError("NL short rewrite allowance is invalid")
@@ -71,7 +73,8 @@ class _IsolatedShortRewriter:
                     "1.0", "request", request_id, "nl", "nl", "hello", {
                         "schemaVersion": 1, "payloadType": "nl_hello_request", "jobId": self.job_id,
                         "configHash": str(job["config_hash"]), "endpoint": profile.endpoint, "model": profile.model,
-                        "backupModel": profile.backupModel, "apiKey": api_key,
+                        "backupModel": profile.backupModel, "apiKey": profile.apiKey,
+                        "protocol": profile.protocol, "providerLabel": profile.providerLabel, "jsonMode": profile.jsonMode,
                         "systemPrompt": nl["systemPrompt"],
                         "apiPolicy": {key: policy[key] for key in WORKER_POLICY_KEYS},
                         "responseProtocol": response_protocol, "promptVersion": prompt_version,

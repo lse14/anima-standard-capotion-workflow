@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
+from functools import partial
 
-from .classify_overlay import ClassifyJsonError, parse_annotation_json, serialize_annotation_json
+from .annotation_json import ClassifyJsonError, parse_annotation_json, serialize_annotation_json
+from .annotation_publication import Artifact, JsonWrite, recover_annotation, publish_annotations
+from .scheduler import BoundedScheduler
 from .count_review_protocol import FINAL_COUNT_VALUES
 from .contracts import WorkLease
 from .db import StateDatabase
 from .overlay import BaselineView, OverlayError, OverlayLayout, WorkingAnnotationView
-from .path_safety import safe_relative_path, sha256_file, windows_paths_equal
-
-
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
+from .path_safety import windows_paths_equal
 
 
 @dataclass(frozen=True)
@@ -50,13 +49,13 @@ class CountReviewOverlayWriter:
         )
         return cls(database, layout, view, job_id)
 
-    def write(
+    def _prepare(
         self,
         lease: WorkLease,
         *,
         annotation_key: str,
         final_count: str,
-    ) -> None:
+    ) -> Artifact:
         if lease.jobId != self.job_id or lease.moduleId != "count_review" or not lease.leaseId:
             raise OverlayError("count review artifact does not belong to an active lease")
         if final_count not in FINAL_COUNT_VALUES:
@@ -74,6 +73,19 @@ class CountReviewOverlayWriter:
             "count_review", lease.leaseId, ".json", data
         )
         relative = os.path.relpath(prepared, self.layout.root).replace("/", "\\")
+        return relative, digest
+
+    def write_batch(
+        self, scheduler: BoundedScheduler, updates: list[tuple[WorkLease, str, str]],
+    ) -> None:
+        writes = [
+            JsonWrite(lease, key, partial(self._prepare, lease, annotation_key=key, final_count=count))
+            for lease, key, count in updates
+        ]
+        publish_annotations(scheduler, self.layout, writes)
+
+    def write(self, lease: WorkLease, *, annotation_key: str, final_count: str) -> None:
+        relative, digest = self._prepare(lease, annotation_key=annotation_key, final_count=final_count)
         self.database.stage_prepared_artifact(
             self.job_id,
             lease.sampleId,
@@ -90,30 +102,7 @@ class CountReviewOverlayWriter:
         prepared_relative_path: str,
         expected_sha256: str,
     ) -> bool:
-        if job_id != self.job_id or not SHA256.fullmatch(expected_sha256):
-            raise OverlayError("count review recovery identity is invalid")
+        if job_id != self.job_id:
+            raise OverlayError("count_review recovery identity is invalid")
         row = self.database.get_sample_with_state(job_id, sample_id)
-        if row["current_module_id"] != "count_review" or row["status"] != "prepared":
-            raise OverlayError("count review recovery state is not prepared")
-        stored_relative = row["prepared_artifact_relative_path"]
-        if (
-            not isinstance(stored_relative, str)
-            or safe_relative_path(stored_relative) != safe_relative_path(prepared_relative_path)
-            or row["prepared_artifact_sha256"] != expected_sha256
-        ):
-            raise OverlayError("count review recovery metadata does not match SQLite")
-        target = self.layout.annotation_path(str(row["annotation_key"]), ".json")
-        prepared = self.layout.resolve_prepared(prepared_relative_path)
-        if target.is_file() and sha256_file(target) == expected_sha256:
-            if prepared.is_file() and sha256_file(prepared) == expected_sha256:
-                prepared.unlink()
-            return True
-        if not prepared.is_file() or sha256_file(prepared) != expected_sha256:
-            return False
-        committed = self.layout.commit_prepared(
-            prepared_relative_path,
-            expected_sha256,
-            str(row["annotation_key"]),
-            ".json",
-        )
-        return sha256_file(committed) == expected_sha256
+        return recover_annotation(self.layout, row, "count_review", prepared_relative_path, expected_sha256)

@@ -392,6 +392,8 @@ class SyncCoreRuntimeScriptTests(unittest.TestCase):
         (self.target / "stale.py").write_text("STALE = True\n", encoding="utf-8")
         self.shared_source = self.root / "shared" / "anima_caption_format" / "anima_caption_format"
         self.shared_target = self.root / ".runtime-build" / "runtimes" / "core" / "Lib" / "site-packages" / "anima_caption_format"
+        self.dictionary_source = self.root / "shared" / "anima_dictionary" / "anima_dictionary"
+        self.dictionary_source.mkdir(parents=True)
         self.shared_source.mkdir(parents=True)
         self.shared_target.mkdir(parents=True)
         (self.shared_source / "format.py").write_text("FORMAT = 'source'\n", encoding="utf-8")
@@ -453,6 +455,14 @@ class SyncCoreRuntimeScriptTests(unittest.TestCase):
             (self.target / "benchmark_baseline_v1.json").read_bytes(),
         )
         self.assertFalse((self.target / "stale.py").exists())
+
+    def test_apply_adds_shared_dictionary_package_for_existing_installations(self) -> None:
+        source = self.dictionary_source / "__init__.py"
+        source.write_text("VALUE = 'reader'\n", encoding="utf-8")
+        completed = self._invoke(apply=True)
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        target = self.shared_target.parent / "anima_dictionary" / "__init__.py"
+        self.assertEqual(source.read_bytes(), target.read_bytes())
 
     def test_apply_syncs_the_shared_formatter_required_by_token_budget_protocol(self) -> None:
         completed = self._invoke(apply=True)
@@ -1213,6 +1223,15 @@ class VerifyProjectScriptTests(unittest.TestCase):
         self.assertIn("token-budget", generator)
         self.assertIn("anima_token_budget_worker.entry", generator)
         self.assertIn("anima_caption_format", generator)
+
+    def test_core_and_classify_both_ship_the_dictionary_reader(self) -> None:
+        distribution = BUILD_DISTRIBUTION_SCRIPT.read_text(encoding="utf-8")
+        generator = RUNTIME_MANIFEST_GENERATOR.read_text(encoding="utf-8")
+        install = (ROOT / "packaging" / "installer" / "install.py").read_text(encoding="utf-8")
+        for runtime in ("core", "classify-e621"):
+            self.assertRegex(distribution, rf"Id = '{runtime}'; .*?anima_dictionary")
+            self.assertRegex(generator, rf'"{runtime}": \(.*?"anima_dictionary"')
+            self.assertRegex(install, rf'"{runtime}": .*?"shared/anima_dictionary/anima_dictionary"')
 
     def test_release_assembly_keeps_policy_runtime_optional_with_explicit_variants(self) -> None:
         distribution = BUILD_DISTRIBUTION_SCRIPT.read_text(encoding="utf-8")

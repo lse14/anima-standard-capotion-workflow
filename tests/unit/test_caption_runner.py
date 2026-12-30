@@ -342,6 +342,64 @@ class CaptionRunnerTests(unittest.TestCase):
             finally:
                 database.close()
 
+    def test_oversized_raw_json_does_not_stop_a_caption_batch(self):
+        from anima_core.annotation_json import AnnotationTooLargeError
+        def reader(key):
+            if key.endswith("1"):
+                raise AnnotationTooLargeError("too large")
+            return None
+        with tempfile.TemporaryDirectory() as temporary:
+            db, scheduler = self._database(Path(temporary), 2, module_batch_size=2)
+            try:
+                report = self._runner(db, scheduler, FakeCaptionTransport(), result_consumer=lambda *_: None,
+                                      raw_e621_reader=reader).run()
+                self.assertEqual((1, 1), (report.completed, report.failed))
+                self.assertEqual(0, db.count_in_flight("job-caption"))
+            finally:
+                db.close()
+
+    def test_long_caption_paths_split_before_worker_exchange(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as temporary:
+            db, scheduler = self._database(Path(temporary), 40, module_batch_size=40)
+            try:
+                transport = FakeCaptionTransport()
+                runner = self._runner(db, scheduler, transport, result_consumer=lambda *_: None)
+                original = runner._work_item
+                def long_item(*args):
+                    item = original(*args)
+                    prefix = ("a" * 150 + "\\") * 99
+                    return replace(item, relativeImagePath=prefix + item.relativeImagePath,
+                                   annotationKey=prefix + item.annotationKey)
+                runner._work_item = long_item
+                self.assertEqual("completed", runner.run().status)
+                self.assertEqual(40, sum(transport.item_counts))
+                self.assertGreater(len(transport.item_counts), 1)
+            finally:
+                db.close()
+
+    def test_invalid_later_provider_or_returned_lease_leaves_earlier_caption_unpublished(self):
+        for case in ("provider", "lease"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                db, scheduler = self._database(Path(temporary), 2, module_batch_size=2)
+                writes = []
+                def outcomes(items):
+                    results = [_result(item) for item in items]
+                    if case == "provider":
+                        results[-1]["provider"] = "CUDAExecutionProvider" if PROVIDER == "CPUExecutionProvider" else "CPUExecutionProvider"
+                    else:
+                        db.return_lease_to_pending("job-caption", items[1].sampleId, lease_id=items[1].leaseId)
+                    return results
+                try:
+                    runner = self._runner(db, scheduler, FakeCaptionTransport(batch_outcomes=outcomes),
+                                          result_consumer=lambda item, result: writes.append(item.sampleId))
+                    with self.assertRaises(CaptionRunnerFatalError):
+                        runner.run()
+                    self.assertEqual([], writes)
+                    self.assertEqual(0, db.count_in_flight("job-caption"))
+                finally:
+                    db.close()
+
     def test_malformed_raw_e621_json_creates_issue_without_tagger_fallback(self) -> None:
         def invalid(_: str) -> object:
             raise RawE621JsonError("raw E621 JSON group artist must be a string array")

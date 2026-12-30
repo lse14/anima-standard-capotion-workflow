@@ -169,8 +169,11 @@ class EmbeddedRuntimeTests(unittest.TestCase):
         for runtime_id, statement in checks.items():
             manifest = RuntimeBundleManifestV1.load(INSTALL_ROOT / "manifests" / "runtimes" / f"{runtime_id}.json")
             completed = subprocess.run(
-                [str(manifest.resolve_interpreter(INSTALL_ROOT)), "-B", "-I", "-c", statement],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, timeout=60,
+                [str(manifest.resolve_interpreter(INSTALL_ROOT)), "-B", "-I", "-X", "utf8", "-c", statement],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", check=False,
+                # Native tensor libraries can take over a minute on a cold Windows disk.
+                timeout=180 if runtime_id in {"policy", "ocr-paddle"} else 60,
+                env={**os.environ, "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"},
             )
             self.assertEqual(0, completed.returncode, f"{runtime_id}: {completed.stderr}")
 

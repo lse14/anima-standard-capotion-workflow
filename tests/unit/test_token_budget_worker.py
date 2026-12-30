@@ -118,6 +118,38 @@ class TokenBudgetWorkerTests(unittest.TestCase):
         candidates = set(observed)
         self.assertGreaterEqual(len(candidates), 4, "every tail-retention candidate must be counted")
 
+    def test_long_non_monotonic_trim_bounds_each_candidate_window(self):
+        source = annotation()
+        source["tags"] = [f"tag{i:04d}" for i in range(401)]
+        source["nl"] = "z" * 12_000
+        windows = []
+        def count_many(texts):
+            windows.append((len(texts), sum(map(len, texts))))
+            # Leave two sparse, non-monotonic fits on either side of a window boundary.
+            return [3 if text.count(b"tag") in {7, 298} else 5 for text in texts]
+        result = self.budget.fit(source, CAPTION_FORMAT, 3, count_many)
+        self.assertEqual("trimmed", result.status)
+        self.assertEqual(source["tags"][:298], result.annotation["tags"])
+        self.assertEqual(source["tags"][298:], result.removed["tags"])
+        self.assertLessEqual(max(n for n, _ in windows), 64)
+        self.assertLessEqual(max(size for _, size in windows), 256 * 1024)
+
+    def test_native_batch_counts_are_bounded_and_wrong_length_is_fatal(self):
+        class Batch(FakeTokenizer):
+            def encode_batch_fast(self, texts, *, add_special_tokens):
+                calls.append((len(texts), sum(len(t.encode()) for t in texts), add_special_tokens))
+                return [FakeEncoding(len(t)) for t in texts]
+
+        calls = []
+        tokenizer = Batch(lambda t: len(t.decode()))
+        inputs = [("猫" * 1536).encode()] * 160 + [b"single"]
+        self.assertEqual([1536] * 160 + [6], self.budget.tokenizer_count_many(tokenizer, inputs))
+        self.assertTrue(calls)
+        self.assertTrue(all(n <= 64 and size <= 256 * 1024 and not special for n, size, special in calls))
+        tokenizer.encode_batch_fast = lambda texts, **kw: []
+        with self.assertRaises(self.budget.TokenBudgetError):
+            self.budget.tokenizer_count_many(tokenizer, inputs)
+
     def test_priority_only_removes_the_first_field_that_can_fit(self) -> None:
         fields = ("quality", "environment", "tags", "appearance")
         for field in fields:

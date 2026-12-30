@@ -1,0 +1,42 @@
+.partial-result { display: grid; gap: 10px; }
+.partial-result dl, .recovery-stage dl { margin: 0; display: flex; flex-wrap: wrap; gap: 10px 22px; }
+.partial-result dt, .recovery-stage dt { max-width: none; font-size: 13px; color: var(--muted); }
+.partial-result dd, .recovery-stage dd { margin: 0; text-align: left; font-size: 18px; font-weight: 650; }
+.partial-result dd { color: var(--success); }
+.partial-result div + div dd { color: #975915; }
+.partial-result code { font-size: 13px; }
+.partial-result p, .recovery-stage p { margin: 0; font-size: 13px; color: #495876; }
+.task-actions .review-link { margin: 0; }
+.active-progress .commit-phase button { width: 100%; }
+.recommit-dialog {
+  width: min(660px, calc(100vw - 24px)); max-width: none; max-height: 89dvh;
+  color: var(--ink); border: 1px solid var(--line); border-radius: 16px; padding: clamp(16px, 3.5vw, 28px);
+  box-shadow: 0 24px 90px #09133535; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.recommit-dialog::backdrop { background: #131b39a3; }
+body:has(.recommit-dialog[open]) { overflow: hidden; }
+.recommit-dialog .recovery-meta { margin: 6px 0 14px; color: var(--muted); font-size: 13px; }
+.recovery-stage { background: var(--tint); padding: 15px; border-radius: 10px; }
+.recovery-stage dl { margin: 10px 0; font-variant-numeric: tabular-nums; }
+.recovery-stage h3 { font-size: 14px; margin-bottom: 2px; }
+.recommit-dialog code { font-size: 13px; color: #384464; word-break: break-word; }
+.recovery-paths { margin: 7px 0 18px; }
+.recovery-paths div { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.recovery-paths dt { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; font-weight: 600; }
+.recovery-paths strong { font-size: 13px; color: var(--success); }
+.recovery-paths strong.check-warning { color: #975915; }
+.recovery-paths dd { margin: 0; }
+.recovery-accept { display: flex; align-items: start; gap: 10px; font-weight: 600; }
+.recovery-accept input { width: 18px; height: 18px; flex: 0 0 18px; margin: 2px 0; }
+.recovery-actions { margin-top: 18px; display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 440px) {
+  .recovery-actions { flex-direction: column-reverse; }
+  .recovery-stage dl { gap: 7px 14px; }
+  .recovery-stage dd { font-size: 16px; }
+}
+
+.restore-tools { display: grid; gap: 12px; justify-items: start; }
+.restore-notice { width: 100%; display: grid; gap: 4px; padding: 12px 14px; border-radius: 10px; background: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
+.restore-notice code { color: var(--muted); }
+.restore-notice progress { width: 100%; height: 7px; margin-top: 4px; }
+.interrupted-export > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }

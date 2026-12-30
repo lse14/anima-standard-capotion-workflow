@@ -15,12 +15,15 @@ from .db_primitives import (
     validate_count_page_limit,
 )
 from .db_schema import DEFAULT_PAGE_SIZE, MAX_COUNT_PAGE_SIZE
+from .file_progress import Report, ignore_progress
 
 
 class CountReviewDatabaseMixin:
     """Count evidence, observation, review decision, and batch confirmation operations."""
 
-    def inherit_repair_count_evidence(self, repair_job_id: str, parent_job_id: str) -> int:
+    def inherit_repair_count_evidence(
+        self, repair_job_id: str, parent_job_id: str, *, report: Report = ignore_progress,
+    ) -> int:
         """Copy validated Classify evidence needed by downstream repair targets."""
         from .count_review_protocol import CountEvidenceV1
 
@@ -91,6 +94,7 @@ class CountReviewDatabaseMixin:
                 )
             inherited += len(parsed)
             cursor = int(rows[-1]["sample_id"])
+            report("repair_evidence", inherited, None)
 
     def get_count_evidence(self, job_id: str, sample_id: int) -> sqlite3.Row:
         row = self.connection.execute(
@@ -275,6 +279,7 @@ class CountReviewDatabaseMixin:
         vlm_count: str | None = None,
         mismatch_only: bool = False,
         limit: int = DEFAULT_PAGE_SIZE,
+        include_lookahead: bool = False,
     ) -> list[sqlite3.Row]:
         """Keyset-page bounded Count Review summaries without loading decision payloads."""
         from .count_review_protocol import COUNT_REVIEW_REASON_CODES, FINAL_COUNT_VALUES
@@ -327,7 +332,7 @@ class CountReviewDatabaseMixin:
                 f"AND o.count_value IN ({placeholders}) AND e.value<>o.count_value"
             )
             parameters.extend((*FINAL_COUNT_VALUES, *FINAL_COUNT_VALUES))
-        parameters.append(limit)
+        parameters.append(limit + 1 if include_lookahead else limit)
         return list(self.connection.execute(
             """SELECT d.sample_id,s.relative_image_path,
                       e.value AS evidence_value,e.review_warning_codes_json,
@@ -416,8 +421,8 @@ class CountReviewDatabaseMixin:
             if targets != set(sample_ids):
                 raise ValueError("count review initialization includes a non-target sample")
             now = utc_now()
-            before = self.connection.total_changes
-            self.connection.executemany(
+            # rowcount excludes the derived review totals maintained by SQLite.
+            inserted = self.connection.executemany(
                 """INSERT OR IGNORE INTO count_review_decisions(
                        job_id,sample_id,schema_version,status,final_count,selected_source,
                        review_reasons_json,version,resolved_at,applied_at,created_at,updated_at
@@ -440,7 +445,7 @@ class CountReviewDatabaseMixin:
                     for sample_id, decision in parsed
                 ],
             )
-            return self.connection.total_changes - before
+            return inserted.rowcount
 
     def count_current_review_targets(self, job_id: str) -> int:
         return int(self.connection.execute(

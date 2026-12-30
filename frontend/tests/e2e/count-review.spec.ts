@@ -2,6 +2,7 @@ import {
   DEFAULT_JOB_ID,
   clearRouteFailure,
   failRoute,
+  holdRoute,
   expect,
   makeSnapshot,
   mutationsFor,
@@ -97,6 +98,80 @@ test.describe("count review characterization", () => {
     await expect.poll(() => mutationsFor(api, "POST", `/api/jobs/${DEFAULT_JOB_ID}/count-review/confirm`).length).toBe(1);
     await page.getByRole("button", { name: "Task", exact: true }).click();
     await expect(page.locator(".task-monitor > .monitor-heading > .status")).toHaveText("running");
+  });
+
+  test("keeps only nearby previews mounted and opens a keyboard-accessible full view", async ({ page, api }) => {
+    setJobSnapshot(api, makeSnapshot({ status: "reviewing", currentModuleId: "count_review" }));
+    const first = api.countReview.items[0];
+    api.countReview.items = Array.from({ length: 50 }, (_, i) => ({
+      ...first, sampleId: i + 1, relativeImagePath: i === 0 ? "sample-a.png" : "archive/" + i + ".png",
+    }));
+    api.countReview.targetCount = api.countReview.pendingCount = 100_000;
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await openCountReview(page);
+    const previews = page.locator(".review-preview");
+    const initial = previews.first();
+    await expect(initial.locator("img")).toBeVisible();
+    expect(await initial.evaluate(el => el.getBoundingClientRect().top)).toBeLessThan(480);
+    expect(await previews.locator("img").count()).toBeLessThan(10);
+    const trigger = initial.getByRole("button", { name: /sample-a.png/ });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const viewer = page.getByRole("dialog");
+    await expect(viewer.getByRole("img")).toHaveAttribute("src", /count-review\/1\/image$/);
+    await viewer.getByRole("button", { name: "Actual size" }).click();
+    await expect(viewer.getByRole("button", { name: "Fit to window" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await previews.last().scrollIntoViewIfNeeded();
+    await expect(previews.last().locator("img")).toBeVisible();
+    await expect(initial.locator("img")).toHaveCount(0);
+    expect(await previews.locator("img").count()).toBeLessThan(10);
+    expect(api.mutations).toHaveLength(0);
+  });
+
+  test("holds filters, page selection and confirmation while a decision is saving", async ({ page, api }) => {
+    setJobSnapshot(api, makeSnapshot({ status: "reviewing", currentModuleId: "count_review" }));
+    await openCountReview(page);
+    const path = "/api/jobs/" + DEFAULT_JOB_ID + "/count-review/1";
+    const release = holdRoute(api, "PUT " + path);
+    const save = page.locator(".review-item").first().getByRole("button", { name: "Use VLM" });
+    try {
+      const request = page.waitForRequest(req => req.method() === "PUT");
+      await save.click();
+      await request;
+      await expect(save).toBeDisabled();
+      await save.dispatchEvent("click");
+      await expect(page.getByLabel("Items per page")).toBeDisabled({ timeout: 1200 });
+      await expect(page.getByLabel("Select this page")).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Confirm and continue" })).toBeDisabled();
+    } finally {
+      release();
+    }
+    await expect(page.getByLabel("Items per page")).toBeEnabled();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(mutationsFor(api, "PUT", path)).toHaveLength(1);
+  });
+
+  test("leaving a pending confirmation cancels its check before a dialog or submission", async ({ page, api }) => {
+    api.countReview.pendingCount = 0;
+    setJobSnapshot(api, makeSnapshot({ status: "reviewing", currentModuleId: "count_review" }));
+    await openCountReview(page);
+    const path = "/api/jobs/" + DEFAULT_JOB_ID + "/count-review";
+    const release = holdRoute(api, "GET " + path);
+    const cancelled = new Set<string>();
+    page.on("requestfailed", req => cancelled.add(new URL(req.url()).pathname));
+    try {
+      const checking = page.waitForRequest(req => new URL(req.url()).pathname === path);
+      await page.getByRole("button", { name: "Confirm and continue" }).click();
+      await checking;
+      await page.getByRole("button", { name: "Task", exact: true }).click();
+      await expect.poll(() => cancelled.has(path), { timeout: 1500 }).toBe(true);
+    } finally {
+      release();
+    }
+    expect(mutationsFor(api, "POST", path + "/confirm")).toHaveLength(0);
   });
 
   test("keeps the continue blocker visible while decisions remain", async ({ page, api }) => {

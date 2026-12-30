@@ -6,9 +6,12 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
+
+from anima_dictionary import read_dictionary
 
 
 MAX_MANIFEST_BYTES = 1_048_576
@@ -324,7 +327,10 @@ class WorkerClassifyResource:
         self.wiki_connection.close()
 
 
-def load_classify_resource(install_root: Path, manifest_relative_path: str, expected_fingerprint: str) -> WorkerClassifyResource:
+def load_classify_resource(
+    install_root: Path, manifest_relative_path: str, expected_fingerprint: str,
+    *, entry_decoder: Callable[[str, str, object], object] | None = None,
+) -> WorkerClassifyResource:
     manifest_path = _resolve_within(install_root, _relative(manifest_relative_path, "resource manifest path"), directory=False)
     data = manifest_path.read_bytes()
     if len(data) > MAX_MANIFEST_BYTES:
@@ -371,11 +377,15 @@ def load_classify_resource(install_root: Path, manifest_relative_path: str, expe
             raise ClassifyResourceError(f"classify resource file does not match manifest: {name}")
         resolved[_relative(name, "resource file path")] = path
     paths = {role: resolved[relative] for role, relative in logical_files.items()}
-    try:
-        dictionary = json.loads(paths["dictionary"].read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ClassifyResourceError("classification dictionary is not strict UTF-8 JSON") from exc
     profile = str(manifest["profile"])
+
+    def project(tag: str, raw: object) -> object:
+        return raw if entry_decoder is None else entry_decoder(profile, tag, raw)
+
+    try:
+        dictionary = read_dictionary(paths["dictionary"], project=project)
+    except (OSError, ValueError) as exc:
+        raise ClassifyResourceError("classification dictionary is invalid") from exc
     if not isinstance(dictionary, dict) or set(dictionary) != {"metadata", "entries"}:
         raise ClassifyResourceError("classification dictionary root is invalid")
     dictionary_metadata = dictionary["metadata"]

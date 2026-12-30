@@ -491,6 +491,12 @@ class JobPreflightTests(unittest.TestCase):
                     self.assertEqual(actual["file_id"], row["image_file_id"])
                     self.assertEqual(actual["size"], row["image_size"])
                     self.assertEqual(actual["mtime_ns"], row["image_mtime_ns"])
+                    from anima_core.pipeline import PipelineService
+                    self.assertTrue(PipelineService._verify_source_fingerprints(database, summary.jobId))
+                    (source / "image.png").write_bytes(b"changed source")
+                    self.assertTrue(PipelineService._verify_source_fingerprints(database, summary.jobId))
+                    (output / "image.png").write_bytes(b"changed copy")
+                    self.assertFalse(PipelineService._verify_source_fingerprints(database, summary.jobId))
                 finally:
                     database.close()
             finally:
@@ -692,6 +698,12 @@ class JobPreflightTests(unittest.TestCase):
                 service.close()
 
     def test_succeeded_live_dataset_lock_is_released_before_confirmation(self) -> None:
+        self._assert_completed_lock_handoff(separate_owner=False)
+
+    def test_succeeded_lock_handoff_from_another_service(self) -> None:
+        self._assert_completed_lock_handoff(separate_owner=True)
+
+    def _assert_completed_lock_handoff(self, *, separate_owner: bool) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             dataset = root / "dataset"
@@ -699,6 +711,7 @@ class JobPreflightTests(unittest.TestCase):
             Image.new("RGB", (3, 3), "white").save(dataset / "image.png")
             catalog, _ = _write_test_resource_library(root, include_ocr=False)
             service = JobPreparationService(root / "state.db", resource_catalog=catalog)
+            successor = JobPreparationService(root / "state.db", resource_catalog=catalog) if separate_owner else service
             try:
                 owner = service.preflight(self._ocr_config(dataset, enabled=False))
                 contender = service.preflight(self._ocr_config(dataset, enabled=False))
@@ -711,13 +724,15 @@ class JobPreflightTests(unittest.TestCase):
                     database.close()
 
                 try:
-                    workspace = service.confirm_workspace(contender.jobId, confirmed=True, confirmed_rebuild=False)
+                    workspace = successor.confirm_workspace(contender.jobId, confirmed=True, confirmed_rebuild=False)
                 except DatasetLockError:
                     workspace = None
                 self.assertIsNotNone(workspace, "a succeeded task's live dataset lock must be released before confirmation")
                 if workspace is not None:
                     self.assertEqual("preparing_workspace", workspace["status"])
             finally:
+                if separate_owner:
+                    successor.close()
                 service.close()
 
     def test_minimal_v5_config_selects_v3_without_changing_v2_to_v4_defaults(self) -> None:
@@ -830,6 +845,101 @@ class JobPreflightTests(unittest.TestCase):
         config.nl["systemPrompt"] = "describe the visible image"
         config.tokenBudget["enabled"] = False
         return config
+
+    def _nl_store_fixture(self):
+        from anima_core.nl_profiles import NlApiProfileStore
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / "dataset"
+        source.mkdir()
+        Image.new("RGB", (3, 3), "white").save(source / "image.png")
+        catalog, _ = _write_test_resource_library(root, include_ocr=False)
+        profiles = NlApiProfileStore(root / "profiles.json")
+        service = JobPreparationService(root / "state.db", resource_catalog=catalog, profile_store=profiles)
+        self.addCleanup(service.close)
+        config = self._input_nl_config(source, input_txt_mode="nl")
+        config.nl.update(apiEnabled=True, apiProfileId="test-profile")
+        return service, config, profiles
+
+    def test_moss_with_txt_input_freezes_its_real_api_scope_budget_and_connection(self):
+        from anima_core.nl_profiles import NlApiProfile
+
+        service, config, profiles = self._nl_store_fixture()
+        profiles.save(NlApiProfile("test-profile", "https://example.test/v1", "model", None, "audit"))
+        config.nl.update(promptVersion="nl-default-prompt-moss-v1", captionPreset="moss-general")
+        summary = service.preflight(config.to_dict())
+        self.assertEqual((1, 1, 5, 2), tuple(summary.api[key] for key in
+                         ("candidateCount", "minRequests", "maxWithBackupRequests", "httpAttemptBudget")))
+        self.assertGreater(summary.api["estimatedUploadBytes"], 0)
+        db = StateDatabase.open(service.database_path)
+        self.addCleanup(db.close)
+        frozen = json.loads(db.get_job(summary.jobId)["config_json"])["nl"]
+        self.assertEqual(2, frozen["apiPolicy"]["maxHttpAttempts"])
+        self.assertEqual("model", frozen["apiRuntime"]["model"])
+        self.assertEqual("audit", frozen["apiRuntime"]["credentialRef"])
+
+    def test_async_moss_requires_the_persisted_budget_even_with_a_manual_limit(self):
+        from unittest.mock import Mock
+        from anima_core.nl_profiles import NlApiProfile
+        from anima_core.nl_runtime import resolve_credentials
+
+        service, config, profiles = self._nl_store_fixture()
+        profiles.save(NlApiProfile("test-profile", "https://example.test/v1", "original", None, "audit"))
+        config.nl.update(promptVersion="nl-default-prompt-moss-v1", captionPreset="moss-general",
+                         apiPolicy={"maxHttpAttempts": 17})
+        job_id = service.start_preflight(config.to_dict())
+        db = StateDatabase.open(service.database_path)
+        self.addCleanup(db.close)
+        deadline = time.monotonic() + 20
+        while True:
+            progress = db.get_preflight_progress(job_id)
+            if progress["status"] not in {"queued", "preflighting"}:
+                break
+            if time.monotonic() >= deadline:
+                self.fail("asynchronous MOSS check did not settle")
+            time.sleep(0.02)
+        self.assertEqual("completed", progress["status"], progress.get("error"))
+        summary = json.loads(progress["summary_json"])
+        self.assertEqual((1, 17), (summary["api"]["candidateCount"], summary["api"]["httpAttemptBudget"]))
+        summary["api"]["httpAttemptBudget"] = 0
+        db.connection.execute("UPDATE preflight_progress SET summary_json=? WHERE job_id=?",
+                              (json.dumps(summary), job_id))
+        with self.assertRaisesRegex(JobPreflightError, "nl_budget_unconfirmed"):
+            service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
+        self.assertEqual("ready", db.get_job(job_id)["status"])
+        db.connection.execute("UPDATE preflight_progress SET summary_json=? WHERE job_id=?",
+                              (progress["summary_json"], job_id))
+        profiles.save(NlApiProfile("test-profile", "https://second.test/v1", "second", None, "other"))
+        service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
+        frozen = json.loads(db.get_job(job_id)["config_json"])["nl"]
+        credentials = Mock()
+        credentials.load.return_value = "local-only"
+        runtime = resolve_credentials(frozen, {}, profiles=profiles, store=credentials)
+        self.assertEqual(("original", 17), (runtime.model, frozen["apiPolicy"]["maxHttpAttempts"]))
+        credentials.load.assert_called_once_with("audit")
+
+    def test_old_zero_budget_moss_txt_preflight_cannot_silently_start_paid_work(self):
+        service, config, _ = self._nl_store_fixture()
+        config.nl.update(promptVersion="nl-default-prompt-moss-v1", captionPreset="moss-general")
+        with patch("anima_core.job_preflight.nl_api_work_enabled", return_value=False):
+            old = service.preflight(config.to_dict())
+        self.assertEqual(0, old.api["httpAttemptBudget"])
+        with self.assertRaisesRegex(JobPreflightError, "preflight"):
+            service.confirm_workspace(old.jobId, confirmed=True, confirmed_rebuild=False)
+        db = StateDatabase.open(service.database_path)
+        self.addCleanup(db.close)
+        self.assertEqual("ready", db.get_job(old.jobId)["status"])
+        self.assertFalse(db.connection.execute("SELECT 1 FROM dataset_claims").fetchone())
+
+    def test_local_txt_input_needs_no_profile_but_api_generation_rejects_missing_saved_connection(self):
+        service, config, _ = self._nl_store_fixture()
+        self.assertEqual(0, service.preflight(config.to_dict()).api["httpAttemptBudget"])
+        config.caption["inputTxtMode"] = "tag"
+        with patch.object(service, "_resolve_resources", side_effect=AssertionError("too late to reject missing profile")):
+            with self.assertRaisesRegex(JobPreflightError, "nl_profile_unavailable"):
+                service.preflight(config.to_dict())
 
     def test_v10_input_nl_has_no_api_prompt_or_budget_requirement(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1251,6 +1361,125 @@ class JobPreflightTests(unittest.TestCase):
             finally:
                 service.close()
 
+    def test_async_preflight_batches_progress_and_publishes_consistent_terminal_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "dataset"
+            source.mkdir()
+            catalog, _ = _write_test_resource_library(root, include_ocr=False)
+            service = JobPreparationService(root / "state.db", resource_catalog=catalog)
+            observed = []
+            update = StateDatabase.update_preflight_progress
+
+            def observe(database, job_id, **kwargs):
+                update(database, job_id, **kwargs)
+                observed.append((kwargs["status"], database.get_job(job_id)["status"]))
+
+            def scan(_builder, _db, _job_id, *, on_progress, **_kwargs):
+                for checked in range(1, 1001):
+                    on_progress(checked, 1000)
+
+            try:
+                with patch.object(StateDatabase, "update_preflight_progress", observe), \
+                     patch("anima_core.job_preflight.ManifestBuilder.count_candidate_images", return_value=1000), \
+                     patch("anima_core.job_preflight.ManifestBuilder.scan_into", scan):
+                    job_id = service.start_preflight(self._ocr_config(source, enabled=False))
+                    with service._preflight_lock:
+                        thread = service._preflight_threads.get(job_id)
+                    if thread is not None:
+                        thread.join(10)
+                        self.assertFalse(thread.is_alive())
+                self.assertEqual(("completed", "ready"), observed[-1])
+                self.assertLess(len(observed), 50)
+            finally:
+                service.close()
+
+    def test_cancelled_progress_is_never_visible_before_job_returns_to_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = StateDatabase.open(root / "state.db")
+            try:
+                config = JobConfig(sourceRoot=str(root), workMode="in_place", overwriteMode="incremental")
+                database.insert_job(JobPreparationService._job_row("cancel-test", config, root))
+                database.create_preflight_progress("cancel-test", total_files=0)
+                database.connection.execute("""
+                    CREATE TRIGGER require_draft BEFORE UPDATE ON preflight_progress
+                    WHEN NEW.status='cancelled' AND (SELECT status FROM jobs WHERE job_id=NEW.job_id)<>'draft'
+                    BEGIN SELECT RAISE(ABORT,'cancelled published before draft'); END
+                """)
+                service = JobPreparationService(root / "state.db")
+                try:
+                    service._persist_preflight_cancelled("cancel-test", "cancelled")
+                    self.assertEqual("cancelled", database.get_preflight_progress("cancel-test")["status"])
+                    self.assertEqual("draft", database.get_job("cancel-test")["status"])
+                finally:
+                    service.close()
+            finally:
+                database.close()
+
+    def test_unlabeled_retry_draft_changes_scope_and_removes_all_frozen_resource_and_budget_fields(self) -> None:
+        from anima_core.unlabeled_retry import retry_draft_from_frozen_config
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "dataset" / "_unlabeled" / "task"
+            source.mkdir(parents=True)
+            config = JobConfig(sourceRoot=str(root / "dataset"), workMode="in_place", overwriteMode="rebuild").to_dict()
+            config["nl"].update(
+                apiProfileId="retry-me", systemPrompt="describe", apiRuntime={"credentialRef": "do-not-copy"},
+                apiPolicy={"maxRequestsPerMinute": 39, "backupEnabled": False, "maxHttpAttempts": 777},
+            )
+            config["moduleBatchSize"]["caption"] = 7
+            for key in ("caption", "classify", "replace", "ocr", "tokenBudget"):
+                config[key].update(resourceManifestRelativePath="old", resourceFingerprint="old")
+            config["dropout"]["quality"].update(resourceManifestRelativePath="old", resourceFingerprint="old")
+            config["classify"].update(wikiDataSourceId="old", dictionaryEntryCount=98, resourceProfile="e621")
+            config["tokenBudget"]["contextLimit"] = 1024
+            draft = retry_draft_from_frozen_config(json.dumps(config), source_root=source)
+            JobPreparationService._reject_client_frozen_resources(draft)
+            parsed = config_from_dict(draft)
+            self.assertEqual(str(source), parsed.sourceRoot)
+            self.assertIsNone(parsed.outputRoot)
+            self.assertEqual(config["moduleBatchSize"], parsed.moduleBatchSize)
+            self.assertEqual("retry-me", parsed.nl["apiProfileId"])
+            self.assertEqual("describe", parsed.nl["systemPrompt"])
+            self.assertEqual({"maxRequestsPerMinute": 39, "backupEnabled": False}, parsed.nl["apiPolicy"])
+            self.assertNotIn("apiRuntime", parsed.nl)
+            self.assertNotIn('"old"', json.dumps(draft))
+            config.update(workMode="full_copy", outputRoot=str(root / "dataset"))
+            copy = config_from_dict(retry_draft_from_frozen_config(json.dumps(config), source_root=source))
+            self.assertEqual("full_copy", copy.workMode)
+            self.assertEqual(root, Path(copy.outputRoot).parent)
+            self.assertNotEqual(config["outputRoot"], copy.outputRoot)
+            self.assertFalse(Path(copy.outputRoot).exists())
+            config["schemaVersion"] = 9
+            with self.assertRaises(ValueError):
+                retry_draft_from_frozen_config(json.dumps(config), source_root=source)
+
+    def test_unlabeled_retry_requires_setup_for_missing_external_resources(self) -> None:
+        from anima_core.unlabeled_retry import build_retry_draft
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "_unlabeled" / "abc"
+            source.mkdir(parents=True)
+            (source / "a.png").touch()
+            config = JobConfig(sourceRoot=str(root), workMode="in_place", overwriteMode="incremental").to_dict()
+            config["nl"]["enabled"] = False
+            config["classify"].update(indexMode="custom", resourceManifestRelativePath="frozen", resourceFingerprint="hash")
+            config["replace"] = {"enabled": True, "indexMode": "custom", "customIndexPath": str(root / "missing.csv"),
+                                 "customIndexSha256": "f" * 64, "customIndexRuleCount": 3}
+            row = {"job_id": "abc", "config_schema_version": 10, "config_json": json.dumps(config), "config_hash": sha256_json(config),
+                   "status": "succeeded_with_issues", "dataset_root": str(root), "dataset_root_key": windows_key(root)}
+            result = build_retry_draft(row, unlabeled=1)
+            self.assertTrue(result["requiresSetup"])
+            self.assertEqual(["classify", "replace"], result["setupSections"])
+            self.assertNotIn("resourceId", result["config"]["classify"])
+            self.assertNotIn("customIndexSha256", result["config"]["replace"])
+            self.assertEqual("", result["config"]["replace"]["customIndexPath"])
+            with self.assertRaises(ValueError):
+                build_retry_draft({**row, "job_id": "../outside"}, unlabeled=1)
+
     def test_async_preflight_returns_before_candidate_count_finishes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1446,6 +1675,56 @@ class JobPreflightTests(unittest.TestCase):
                 self.assertEqual("failed", job["status"])
             finally:
                 release.set()
+                service.close()
+
+    def test_rebuild_without_second_confirmation_leaves_ready_job_retryable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "dataset"
+            source.mkdir()
+            Image.new("RGB", (3, 3)).save(source / "image.png")
+            (source / "image.json").write_text('{"nl":"Original."}', encoding="utf-8")
+            catalog, _ = _write_test_resource_library(root, include_ocr=False)
+            service = JobPreparationService(root / "state.db", resource_catalog=catalog)
+            config = self._ocr_config(source, enabled=False)
+            config["overwriteMode"] = "rebuild"
+            try:
+                job_id = service.preflight(config).jobId
+                database = StateDatabase.open(root / "state.db")
+                try:
+                    original = dict(database.get_job(job_id))
+                    with self.assertRaisesRegex(JobPreflightError, "second confirmation"):
+                        service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
+                    self.assertEqual(original, dict(database.get_job(job_id)))
+                    self.assertEqual(0, database.connection.execute("SELECT COUNT(*) FROM nl_history").fetchone()[0])
+                    self.assertEqual(0, database.connection.execute("SELECT COUNT(*) FROM dataset_claims").fetchone()[0])
+                    result = service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=True)
+                    self.assertEqual("preparing_workspace", result["status"])
+                finally:
+                    database.close()
+            finally:
+                service.close()
+
+    def test_duplicate_workspace_confirmation_does_not_fail_active_job(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "dataset"
+            source.mkdir()
+            Image.new("RGB", (3, 3)).save(source / "image.png")
+            catalog, _ = _write_test_resource_library(root, include_ocr=False)
+            service = JobPreparationService(root / "state.db", resource_catalog=catalog)
+            try:
+                job_id = service.preflight(self._ocr_config(source, enabled=False)).jobId
+                service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
+                database = StateDatabase.open(root / "state.db")
+                try:
+                    original = dict(database.get_job(job_id))
+                    with self.assertRaisesRegex(JobPreflightError, "only a ready"):
+                        service.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
+                    self.assertEqual(original, dict(database.get_job(job_id)))
+                finally:
+                    database.close()
+            finally:
                 service.close()
 
     def test_confirm_creates_overlay_only_after_explicit_confirmation(self) -> None:

@@ -4,15 +4,20 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from itertools import islice
 from pathlib import Path
 from collections.abc import Callable, Sequence
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .model import AestheticScorer, load_lse14_scorer
-from .policy import PolicyError, apply_policy, lift_aesthetic_score
+from .policy import ArtistPathError, apply_policy, lift_aesthetic_score
 from .protocol import MAX_BATCH_SIZE, PolicyHelloV1, PolicyWorkItemV1, parse_hello
+from .quality_images import MAX_SCORING_PIXELS, check_clip_extent
 from .resource import PolicyResourceError, load_policy_resource
 
 
@@ -27,6 +32,13 @@ class PolicyWorkerError(RuntimeError):
         self.code = code
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
 def _within(root: Path, relative: str) -> Path:
     candidate = (root / Path(relative.replace("\\", os.sep))).resolve()
     if os.path.commonpath((str(root), str(candidate))) != str(root):
@@ -38,27 +50,26 @@ def _image_file_id(information: os.stat_result) -> str:
     return f"{getattr(information, 'st_dev', 0)}:{getattr(information, 'st_ino', 0)}"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _atomic_write(path: Path, data: bytes) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
-        with temporary.open("xb") as destination:
+        with os.fdopen(fd, "wb") as destination:
             destination.write(data)
             destination.flush()
             os.fsync(destination.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    return _sha256(path)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                break
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 32 or attempt == 4:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return hashlib.sha256(data).hexdigest()
 
 
 class PolicyWorker:
@@ -132,7 +143,10 @@ class PolicyWorker:
     def _read_json(self, item: PolicyWorkItemV1) -> dict[str, object]:
         path = self._json_path(item)
         try:
-            data = path.read_bytes()
+            with path.open("rb") as source:
+                data = source.read(32 * 1024)
+                if len(data) == 32 * 1024:
+                    data += source.read(MAX_JSON_BYTES + 1 - len(data))
         except FileNotFoundError as exc:
             raise PolicyWorkerError("policy_json_missing", "working JSON does not exist") from exc
         except OSError as exc:
@@ -140,8 +154,8 @@ class PolicyWorker:
         if not data or len(data) > MAX_JSON_BYTES:
             raise PolicyWorkerError("policy_json_invalid", "working JSON is blank or exceeds 1 MiB")
         try:
-            value = json.loads(data.decode("utf-8-sig"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
+            value = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError) as exc:
             raise PolicyWorkerError("policy_json_invalid", "working JSON is not valid UTF-8 JSON") from exc
         if not isinstance(value, dict):
             raise PolicyWorkerError("policy_json_invalid", "working JSON must be an object")
@@ -156,19 +170,20 @@ class PolicyWorker:
                 raise PolicyWorkerError("policy_source_fingerprint_mismatch", "image size or timestamp changed")
             if item.imageFileId is not None and _image_file_id(information) != item.imageFileId:
                 raise PolicyWorkerError("policy_source_fingerprint_mismatch", "image file identity changed")
-            image = Image.open(path)
-            if int(getattr(image, "n_frames", 1)) != 1:
-                image.close()
-                raise PolicyWorkerError("policy_image_decode_failed", "multi-frame images are unsupported")
-            image.seek(0)
-            prepared = ImageOps.exif_transpose(image)
-            prepared.load()
-            if prepared is not image:
-                image.close()
-            return prepared
+            with Image.open(path) as image:
+                if int(getattr(image, "n_frames", 1)) != 1:
+                    raise PolicyWorkerError("policy_image_decode_failed", "multi-frame images are unsupported")
+                image.seek(0)
+                try:
+                    check_clip_extent(image.size)
+                except ValueError as exc:
+                    raise PolicyWorkerError("policy_image_decode_failed", str(exc)) from exc
+                prepared = ImageOps.exif_transpose(image)
+                prepared.load()
+                return prepared
         except PolicyWorkerError:
             raise
-        except (OSError, UnidentifiedImageError, ValueError) as exc:
+        except (OSError, UnidentifiedImageError, Image.DecompressionBombError, ValueError) as exc:
             raise PolicyWorkerError("policy_image_decode_failed", "image decoding failed") from exc
 
     def _prepared_path(self, lease_id: str) -> tuple[Path, str]:
@@ -180,7 +195,7 @@ class PolicyWorker:
 
     @staticmethod
     def _issue(item: PolicyWorkItemV1, error: PolicyWorkerError) -> dict[str, object]:
-        repair = "classify" if error.code in {"policy_json_missing", "policy_json_invalid", "policy_json_read_failed"} else "dropout"
+        repair = "classify" if error.code in {"policy_json_missing", "policy_json_invalid"} else "dropout"
         return {
             "schemaVersion": 1,
             "status": "issue",
@@ -199,33 +214,36 @@ class PolicyWorker:
         if not items or len(items) > MAX_BATCH_SIZE:
             raise PolicyWorkerError("policy_protocol_violation", "policy batch exceeds the protocol limit")
 
+        if (len({item.leaseId.casefold() for item in items}) != len(items)
+                or len({item.sampleId for item in items}) != len(items)):
+            raise PolicyWorkerError("policy_protocol_violation", "policy batch has overlapping sample or lease identities")
+
         payloads: dict[int, dict[str, object]] = {}
-        images: dict[int, Image.Image] = {}
         outcomes: dict[int, dict[str, object]] = {}
         for item in items:
             try:
                 payloads[item.sampleId] = self._read_json(item)
-                if self.hello.quality.enabled:
-                    images[item.sampleId] = self._open_image(item)
             except PolicyWorkerError as exc:
                 outcomes[item.sampleId] = self._issue(item, exc)
 
         scores: dict[int, float] = {}
-        score_items = [item for item in items if item.sampleId in images and item.sampleId not in outcomes]
-        if score_items:
-            if self.scorer is None:
-                raise PolicyWorkerError("policy_protocol_violation", "quality scorer is unavailable")
+        if self.hello.quality.enabled:
             micro_batch_size = self.hello.quality.batchSize
-            try:
-                for start in range(0, len(score_items), micro_batch_size):
-                    micro_items = score_items[start : start + micro_batch_size]
+            micro_items: list[PolicyWorkItemV1] = []
+            images: list[Image.Image] = []
+            pixels = 0
+
+            def score_batch() -> None:
+                nonlocal pixels
+                if not images:
+                    return
+                try:
+                    if self.scorer is None:
+                        raise PolicyWorkerError("policy_protocol_violation", "quality scorer is unavailable")
                     try:
-                        values = self.scorer.score([images[item.sampleId] for item in micro_items])
+                        values = self.scorer.score(images)
                         if len(values) != len(micro_items):
                             raise RuntimeError("policy scorer returned the wrong result count")
-                        # The offset is applied to the inferred score itself, not to the
-                        # tier cut, so the reported aestheticScore and the frozen tiers
-                        # both see the same raised value.
                         scores.update(
                             (item.sampleId, lift_aesthetic_score(score))
                             for item, score in zip(micro_items, values, strict=True)
@@ -234,43 +252,91 @@ class PolicyWorker:
                         error = PolicyWorkerError("policy_inference_failed", f"aesthetic inference failed: {exc}")
                         for item in micro_items:
                             outcomes[item.sampleId] = self._issue(item, error)
+                finally:
+                    for image in images:
+                        image.close()
+                    images.clear()
+                    micro_items.clear()
+                    pixels = 0
+
+            try:
+                for item in items:
+                    if item.sampleId in outcomes:
+                        continue
+                    try:
+                        image = self._open_image(item)
+                    except PolicyWorkerError as exc:
+                        outcomes[item.sampleId] = self._issue(item, exc)
+                        continue
+                    size = image.width * image.height
+                    if images and pixels + size > MAX_SCORING_PIXELS:
+                        score_batch()
+                    micro_items.append(item)
+                    images.append(image)
+                    pixels += size
+                    if len(images) == micro_batch_size or pixels >= MAX_SCORING_PIXELS:
+                        score_batch()
+                score_batch()
             finally:
-                for image in images.values():
+                for image in images:
                     image.close()
 
-        for item in items:
-            if item.sampleId in outcomes:
-                continue
+        def outputs():
+            # Apply the policy in input order, including any random decisions.
+            for item in items:
+                if item.sampleId in outcomes:
+                    continue
+                try:
+                    result, decision = apply_policy(
+                        payloads[item.sampleId],
+                        annotation_key=item.annotationKey,
+                        relative_image_path=item.relativeImagePath,
+                        config=self.hello.policy,
+                        aesthetic_score=scores.get(item.sampleId),
+                        artist_root_name=self.hello.artistRootName,
+                    )
+                    data = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+                    if len(data) > MAX_JSON_BYTES:
+                        raise PolicyWorkerError("policy_json_invalid", "policy output exceeds 1 MiB")
+                    prepared, relative = self._prepared_path(item.leaseId)
+                    yield item, prepared, data, {
+                        "schemaVersion": 1,
+                        "status": "prepared",
+                        "sampleId": item.sampleId,
+                        "leaseId": item.leaseId,
+                        "relativeImagePath": item.relativeImagePath,
+                        "preparedRelativePath": relative,
+                        "aestheticScore": scores.get(item.sampleId),
+                        "quality": result["quality"],
+                        "decision": asdict(decision),
+                    }
+                except PolicyWorkerError as exc:
+                    outcomes[item.sampleId] = self._issue(item, exc)
+                except ArtistPathError as exc:
+                    outcomes[item.sampleId] = self._issue(item, PolicyWorkerError("policy_artist_path_invalid", str(exc)))
+                except OSError:
+                    outcomes[item.sampleId] = self._issue(
+                        item, PolicyWorkerError("policy_output_write_failed", "policy output could not be written")
+                    )
+                except (ValueError, RecursionError) as exc:
+                    outcomes[item.sampleId] = self._issue(item, PolicyWorkerError("policy_json_invalid", str(exc)))
+
+        def save(entry):
+            item, path, data, metadata = entry
             try:
-                result, decision = apply_policy(
-                    payloads[item.sampleId],
-                    annotation_key=item.annotationKey,
-                    relative_image_path=item.relativeImagePath,
-                    config=self.hello.policy,
-                    aesthetic_score=scores.get(item.sampleId),
-                    artist_root_name=self.hello.artistRootName,
+                metadata["sha256"] = _atomic_write(path, data)
+                return item.sampleId, metadata
+            except OSError:
+                return item.sampleId, self._issue(
+                    item, PolicyWorkerError("policy_output_write_failed", "policy output could not be written")
                 )
-                data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                if len(data) > MAX_JSON_BYTES:
-                    raise PolicyWorkerError("policy_json_invalid", "policy output exceeds 1 MiB")
-                prepared, relative = self._prepared_path(item.leaseId)
-                digest = _atomic_write(prepared, data)
-                outcomes[item.sampleId] = {
-                    "schemaVersion": 1,
-                    "status": "prepared",
-                    "sampleId": item.sampleId,
-                    "leaseId": item.leaseId,
-                    "relativeImagePath": item.relativeImagePath,
-                    "preparedRelativePath": relative,
-                    "sha256": digest,
-                    "aestheticScore": scores.get(item.sampleId),
-                    "quality": result["quality"],
-                    "decision": asdict(decision),
-                }
-            except PolicyWorkerError as exc:
-                outcomes[item.sampleId] = self._issue(item, exc)
-            except (PolicyError, OSError, ValueError) as exc:
-                outcomes[item.sampleId] = self._issue(item, PolicyWorkerError("policy_json_invalid", str(exc)))
+
+        # At most four serialized annotations (1 MiB each) await fsync.
+        pending = outputs()
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="policy-write") as pool:
+            while window := list(islice(pending, 4)):
+                outcomes.update(map(save, window) if len(window) == 1 else pool.map(save, window))
+                del window
 
         return {
             "schemaVersion": 1,

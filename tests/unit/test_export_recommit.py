@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,9 +17,9 @@ from PIL import Image
 
 from anima_core.annotation_backup import write_backup
 from anima_core.commit_journal import CommitJournal, write as write_commit_journal
-from anima_core.contracts import JobConfig, SampleRunState
+from anima_core.contracts import JobConfig, SampleRunState, sha256_json
 from anima_core.db import StateDatabase
-from anima_core.export_recommit import ExportRecommitError, ExportRecommitService
+from anima_core.export_recommit import ExportRecommitError, ExportRecommitService, _scan_inventory
 from anima_core.export_staging import create_hardlink_staging
 from anima_core.job_preflight import JobPreparationService
 from anima_core.overlay import OverlayLayout
@@ -144,6 +145,79 @@ class ExportRecommitTests(unittest.TestCase):
             finally:
                 fixture.preparation.close()
 
+    def test_same_size_inventory_replacements_invalidate_the_cleanup_confirmation(self):
+        for case in ("rename", "replace", "partial"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                fixture = self._interrupted_job(Path(temporary))
+                try:
+                    service = ExportRecommitService(fixture.database_path)
+                    file = fixture.staging / "inventory" / "evidence.bin"
+                    if case == "partial":
+                        file = fixture.backup.with_suffix(".zip.partial")
+                        file.parent.mkdir(exist_ok=True)
+                        file.write_bytes(b"partial")
+                    previous = service.preview(fixture.job_id)
+                    self.assertTrue(previous["safeToRecommit"])
+                    if case == "rename":
+                        file = file.rename(file.with_name("renamed.bin"))
+                    else:
+                        other = Path(temporary) / "other.bin"
+                        stat = file.stat()
+                        other.write_bytes(b"x" * stat.st_size)
+                        os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                        os.replace(other, file)
+                    with self.assertRaisesRegex(ExportRecommitError, "fingerprint"):
+                        service.recommit(fixture.job_id, confirmed=True,
+                                         inventory_fingerprint=previous["inventoryFingerprint"])
+                    self.assertTrue(file.is_file())
+                    self.assertTrue(fixture.staging.is_dir())
+                finally:
+                    fixture.preparation.close()
+
+    def test_single_directory_inventory_and_artifact_hashing_are_streamed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._interrupted_job(Path(temporary))
+            db = StateDatabase.open(fixture.database_path)
+            try:
+                service = ExportRecommitService(fixture.database_path)
+                with patch("anima_core.export_recommit.sorted", create=True, side_effect=AssertionError("all entries sorted")):
+                    inventory = _scan_inventory(fixture.staging, max_entries=1000)
+                    self.assertEqual(0, inventory.exitCode)
+                context = service._context(db, fixture.job_id)
+                expected = [
+                    {"annotationKey": "sample", "kind": row["kind"], "relativePath": row["relative_path"],
+                     "sha256": row["sha256"]} for row in db.connection.execute(
+                         "SELECT * FROM export_artifacts WHERE job_id=? ORDER BY kind", (fixture.job_id,),
+                     )
+                ]
+                with patch("anima_core.export_recommit.sha256_json", side_effect=AssertionError("all artifacts buffered")):
+                    overlay = service._overlay_state(db, context)
+                self.assertEqual(sha256_json(expected), overlay["artifactFingerprint"])
+            finally:
+                db.close()
+                fixture.preparation.close()
+
+    def test_moss_changes_invalidate_confirmation_before_stage_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._interrupted_job(Path(temporary))
+            db = StateDatabase.open(fixture.database_path)
+            try:
+                service = ExportRecommitService(fixture.database_path)
+                config = json.loads(db.get_job(fixture.job_id)["config_json"])
+                config["nl"].update(enabled=True, promptVersion="nl-default-prompt-moss-v1")
+                db.connection.execute("UPDATE jobs SET config_json=?,config_hash=? WHERE job_id=?",
+                                      (json.dumps(config), sha256_json(config), fixture.job_id))
+                previous = service.preview(fixture.job_id)
+                fixture.layout.write_moss_sidecar("sample.png", b"invalid")
+                self.assertFalse(service.preview(fixture.job_id)["safeToRecommit"])
+                with self.assertRaises(ExportRecommitError):
+                    service.recommit(fixture.job_id, confirmed=True,
+                                     inventory_fingerprint=previous["inventoryFingerprint"])
+                self.assertTrue(fixture.staging.is_dir())
+            finally:
+                db.close()
+                fixture.preparation.close()
+
     def test_confirmation_and_second_scan_conflicts_never_remove_stage(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self._interrupted_job(Path(temporary))
@@ -240,6 +314,62 @@ class ExportRecommitTests(unittest.TestCase):
                 self.assertTrue(truncated["stage"]["truncated"])
                 self.assertFalse(truncated["safeToRecommit"])
                 self.assertTrue(fixture.staging.is_dir())
+            finally:
+                fixture.preparation.close()
+
+    def test_recommit_rejects_changed_frozen_config_before_cleaning_stage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._interrupted_job(Path(temporary))
+            service = ExportRecommitService(fixture.database_path)
+            preview = service.preview(fixture.job_id)
+            database = StateDatabase.open(fixture.database_path)
+            try:
+                database.connection.execute("UPDATE jobs SET config_hash=?", ("f" * 64,))
+            finally:
+                database.close()
+            try:
+                with self.assertRaisesRegex(ExportRecommitError, "configuration"):
+                    service.recommit(fixture.job_id, confirmed=True, inventory_fingerprint=preview["inventoryFingerprint"])
+                self.assertTrue((fixture.staging / "inventory" / "evidence.bin").is_file())
+            finally:
+                fixture.preparation.close()
+
+    def test_failed_recommit_can_be_reviewed_and_retried_without_restarting_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._interrupted_job(Path(temporary))
+            try:
+                service = ExportRecommitService(fixture.database_path)
+                preview = service.preview(fixture.job_id)
+                with patch("anima_core.export_commit.create_hardlink_staging", side_effect=OSError("disk full")):
+                    with self.assertRaises(ExportRecommitError):
+                        service.recommit(fixture.job_id, confirmed=True, inventory_fingerprint=preview["inventoryFingerprint"])
+                self.assertEqual(b"legacy\n", (fixture.dataset / "sample.txt").read_bytes())
+                preview = service.preview(fixture.job_id)
+                self.assertTrue(preview["safeToRecommit"])
+                result = service.recommit(fixture.job_id, confirmed=True, inventory_fingerprint=preview["inventoryFingerprint"])
+                self.assertEqual("succeeded", result["status"])
+            finally:
+                fixture.preparation.close()
+
+    def test_recommit_does_not_delete_or_reuse_another_tasks_valid_zip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._interrupted_job(Path(temporary))
+            try:
+                fixture.backup.parent.mkdir()
+                write_backup(fixture.dataset, fixture.backup, lambda cursor: [
+                    {"sample_id": 1, "annotation_key": "another", "in_processing_scope": True},
+                ] if cursor is None else [])
+                original = fixture.backup.read_bytes()
+                service = ExportRecommitService(fixture.database_path)
+                preview = service.preview(fixture.job_id)
+                self.assertFalse(preview["backup"]["cleanupSafe"])
+                self.assertFalse(preview["safeToRecommit"])
+                with self.assertRaises(ExportRecommitError):
+                    service.recommit(
+                        fixture.job_id, confirmed=True, inventory_fingerprint=preview["inventoryFingerprint"],
+                    )
+                self.assertEqual(original, fixture.backup.read_bytes())
+                self.assertTrue(fixture.staging.exists())
             finally:
                 fixture.preparation.close()
 

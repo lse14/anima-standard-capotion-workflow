@@ -19,6 +19,7 @@ from anima_core.export_runner import ExportRunner
 from anima_core.job_preflight import JobPreparationService
 from anima_core.overlay import BaselineView, OverlayLayout, WorkingAnnotationView
 from anima_core.pipeline import PipelineService
+from anima_core.raw_e621 import RAW_E621_GROUPS
 from anima_core.scheduler import BoundedScheduler
 from test_job_preflight import _write_test_resource_library, JobPreflightTests
 
@@ -32,7 +33,7 @@ class NoWorker:
 
 
 class IncrementalAcceptanceTests(unittest.TestCase):
-    def prepare(self, root, annotations, *, override=None, full_copy=False):
+    def prepare(self, root, annotations, *, override=None, full_copy=False, classify_enabled=False):
         dataset = root / "dataset"
         dataset.mkdir()
         for name, siblings in annotations.items():
@@ -42,6 +43,7 @@ class IncrementalAcceptanceTests(unittest.TestCase):
         config = JobConfig(sourceRoot=str(dataset), workMode="full_copy" if full_copy else "in_place", outputRoot=str(root / "output") if full_copy else None, overwriteMode="incremental")
         for section in (config.caption, config.classify, config.replace, config.ocr, config.nl, config.dropout, config.countReview):
             section["enabled"] = False
+        config.classify["enabled"] = classify_enabled
         config.tokenBudget["enabled"] = True
         config.export["format"] = "both"
         if override == "txt":
@@ -59,6 +61,34 @@ class IncrementalAcceptanceTests(unittest.TestCase):
         prep.confirm_workspace(summary.jobId, confirmed=True, confirmed_rebuild=False)
         db = StateDatabase.open(root / "state.db")
         return prep, db, summary
+
+    def test_raw_e621_input_without_standard_labels_is_converted_only_with_classification(self):
+        grouped = {key: [] for key in RAW_E621_GROUPS}
+        grouped["general"] = ["solo", "cat"]
+        grouped["artist"] = ["artist_1"]
+        raw = json.dumps(grouped).encode()
+        invalid = json.dumps({**grouped, "artist": ["invalid\nartist"]}).encode()
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                prep, db, summary = self.prepare(root, {
+                    "raw": {".json": raw},
+                    "raw.empty": {".json": raw, ".txt": b" \r\n"},
+                    "both": {".json": raw, ".txt": b"manual, tags"},
+                    "standard": {".json": json.dumps(ANNOTATION).encode()},
+                    "damaged": {".json": invalid},
+                }, classify_enabled=enabled)
+                try:
+                    rows = {row["annotation_key"]: row for row in db.page_samples(summary.jobId, limit=10)}
+                    for name in ("raw", "raw.empty"):
+                        self.assertEqual(not enabled, bool(rows[name]["incremental_preserve"]))
+                    for name in ("both", "standard", "damaged"):
+                        self.assertTrue(rows[name]["incremental_preserve"], name)
+                    self.assertEqual("invalid_existing_json", rows["damaged"]["incremental_preserve_reason"])
+                    self.assertEqual(raw, (root / "dataset" / "raw.json").read_bytes())
+                finally:
+                    db.close()
+                    prep.close()
 
     def test_presence_matrix_and_explicit_overwrite_priority(self):
         for override in (None, "overwriteJson", "overwriteCount", "txt"):

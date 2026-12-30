@@ -138,11 +138,11 @@ def validate_token_budget_outcome(
     _frame_bound(value)
     item = _object(value, "Token Budget outcome")
     status = item.get("status")
-    if status not in {"within_budget", "trimmed", "overflow", "failed"}:
+    if not isinstance(status, str) or status not in {"within_budget", "trimmed", "overflow", "failed"}:
         raise TokenBudgetProtocolError("Token Budget outcome status is invalid")
     if status == "failed":
         _keys(item, {"schemaVersion", "payloadType", "sampleId", "leaseId", "status", "code"})
-        if item["schemaVersion"] != 1 or item["payloadType"] != "token_budget_outcome":
+        if type(item["schemaVersion"]) is not int or item["schemaVersion"] != 1 or item["payloadType"] != "token_budget_outcome":
             raise TokenBudgetProtocolError("Token Budget failure identity is invalid")
         if _integer(item["sampleId"], "sampleId", minimum=1) != expected_sample_id or _identifier(item["leaseId"], "leaseId") != expected_lease_id:
             raise TokenBudgetProtocolError("Token Budget failure identity does not match the lease")
@@ -151,7 +151,7 @@ def validate_token_budget_outcome(
     common = {"schemaVersion", "payloadType", "sampleId", "leaseId", "status", "originalTokens", "finalTokens", "removed"}
     expected = common | ({"annotation", "flatTextSha256"} if status != "overflow" else set())
     _keys(item, expected)
-    if item["schemaVersion"] != 1 or item["payloadType"] != "token_budget_outcome":
+    if type(item["schemaVersion"]) is not int or item["schemaVersion"] != 1 or item["payloadType"] != "token_budget_outcome":
         raise TokenBudgetProtocolError("Token Budget outcome identity is invalid")
     if _integer(item["sampleId"], "sampleId", minimum=1) != expected_sample_id or _identifier(item["leaseId"], "leaseId") != expected_lease_id:
         raise TokenBudgetProtocolError("Token Budget outcome identity does not match the lease")

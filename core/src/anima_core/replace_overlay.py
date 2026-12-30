@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
 
-from .classify_overlay import parse_annotation_json, serialize_annotation_json
+from .annotation_json import parse_annotation_json, serialize_annotation_json
+from .annotation_publication import Artifact, JsonWrite, recover_annotation
+from .contracts import WorkLease, sha256_json
 from .db import StateDatabase
 from .overlay import OverlayError, OverlayLayout
-from .path_safety import safe_relative_path, sha256_file, windows_paths_equal
+from .path_safety import safe_relative_path, windows_paths_equal
 
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -37,19 +40,35 @@ class ReplaceOverlayWriter:
         """Replacement is a single non-recursive round, so a re-run must not replace twice."""
         path = self.layout.resource_path(_provenance_relative(annotation_key))
         try:
-            return path.read_text(encoding="utf-8").strip() if path.is_file() else None
-        except OSError:
+            with path.open("rb") as handle:
+                value = handle.read(65).decode("ascii")
+        except FileNotFoundError:
             return None
+        except (OSError, UnicodeError) as exc:
+            raise OverlayError("replace provenance cannot be read") from exc
+        if SHA256.fullmatch(value) is None:
+            raise OverlayError("invalid replace provenance")
+        return value
 
     def mark_provenance(self, annotation_key: str, fingerprint: str) -> None:
         self.layout.write_resource(_provenance_relative(annotation_key), fingerprint.encode("utf-8"))
 
-    def write(self, *, sample_id: int, lease_id: str, annotation_key: str, projection: dict[str, object], provenance: str | None = None) -> None:
+    def _prepare(self, lease_id: str, projection: dict[str, object]) -> Artifact:
         data = serialize_annotation_json(projection)
         if parse_annotation_json(data) != projection:
             raise OverlayError("replace projection does not round-trip as strict JSON")
         prepared, digest = self.layout.write_prepared("replace", lease_id, ".json", data)
         relative = os.path.relpath(prepared, self.layout.root).replace("/", "\\")
+        return relative, digest
+
+    def plan_write(self, lease: WorkLease, key: str, projection: dict[str, object], fingerprint: str) -> JsonWrite:
+        return JsonWrite(
+            lease, key, lambda: self._prepare(str(lease.leaseId), projection),
+            after_publish=lambda: self.mark_provenance(key, fingerprint),
+        )
+
+    def write(self, *, sample_id: int, lease_id: str, annotation_key: str, projection: dict[str, object], provenance: str | None = None) -> None:
+        relative, digest = self._prepare(lease_id, projection)
         self.database.stage_prepared_artifact(
             self.job_id, sample_id, lease_id=lease_id, relative_path=relative, sha256=digest,
         )
@@ -58,24 +77,23 @@ class ReplaceOverlayWriter:
             self.mark_provenance(annotation_key, provenance)
 
     def recover_prepared(self, job_id: str, sample_id: int, prepared_relative_path: str, expected_sha256: str) -> bool:
-        if job_id != self.job_id or not SHA256.fullmatch(expected_sha256):
+        if job_id != self.job_id:
             raise OverlayError("replace recovery identity is invalid")
         row = self.database.get_sample_with_state(job_id, sample_id)
-        if row["current_module_id"] != "replace" or row["status"] != "prepared":
-            raise OverlayError("replace recovery state is not prepared")
-        if (
-            not isinstance(row["prepared_artifact_relative_path"], str)
-            or safe_relative_path(str(row["prepared_artifact_relative_path"])) != safe_relative_path(prepared_relative_path)
-            or row["prepared_artifact_sha256"] != expected_sha256
-        ):
-            raise OverlayError("replace recovery metadata does not match SQLite")
-        target = self.layout.annotation_path(str(row["annotation_key"]), ".json")
-        prepared = self.layout.resolve_prepared(prepared_relative_path)
-        if target.is_file() and sha256_file(target) == expected_sha256:
-            if prepared.is_file() and sha256_file(prepared) == expected_sha256:
-                prepared.unlink()
-            return True
-        if not prepared.is_file() or sha256_file(prepared) != expected_sha256:
+        # Check the frozen index before the first possible annotation rename.
+        job = self.database.get_job(job_id)
+        config = json.loads(job["config_json"])
+        if not isinstance(config, dict) or sha256_json(config) != job["config_hash"]:
+            raise OverlayError("replace recovery configuration changed")
+        replace = config.get("replace")
+        if not isinstance(replace, dict):
+            raise OverlayError("invalid frozen replacement configuration")
+        field = "customIndexSha256" if replace.get("indexMode") == "custom" else "resourceFingerprint"
+        fingerprint = replace.get(field)
+        if fingerprint is not None and (not isinstance(fingerprint, str) or not SHA256.fullmatch(fingerprint)):
+            raise OverlayError("invalid frozen replacement fingerprint")
+        if not recover_annotation(self.layout, row, "replace", prepared_relative_path, expected_sha256):
             return False
-        committed = self.layout.commit_prepared(prepared_relative_path, expected_sha256, str(row["annotation_key"]), ".json")
-        return sha256_file(committed) == expected_sha256
+        if fingerprint is not None:
+            self.mark_provenance(str(row["annotation_key"]), fingerprint)
+        return True

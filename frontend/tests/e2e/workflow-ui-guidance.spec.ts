@@ -187,7 +187,7 @@ test.describe("workflow guidance for remaining modules", () => {
       await field.getByRole("button").click();
       const tooltip = page.getByRole("tooltip");
       await expect(tooltip).toContainText(scenario.firstLine);
-      await expect(tooltip).toContainText("@" + (scenario.language === "en" ? "name" : "名称"));
+      await expect(tooltip).toContainText(scenario.language === "en" ? "uiokv or @uiokv" : "uiokv 或 @uiokv");
       await expect(tooltip).toContainText(scenario.preflight);
       await expect(tooltip).toContainText(scenario.folder);
       await expect(tooltip).toContainText(scenario.character);
@@ -247,7 +247,7 @@ test.describe("workflow guidance responsive contracts", () => {
 
   test("keeps a clicked mobile tooltip inside the Chinese viewport and closes it outside", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await openApp(page, { language: "zh" });
+    await openApp(page, { language: "zh-CN" });
     await page.locator(".field-info-button:visible").first().click();
     const tooltip = page.locator(".field-tooltip:visible");
     await expect(tooltip).toBeVisible();

@@ -218,6 +218,7 @@ export function makeSnapshot({
     nextAfterEventId: 7,
     nextIssueAfterSampleId: 0,
     nextIssueAfterIssueId: null,
+    hasMoreIssues: false,
     snapshotRequired: false,
   };
 }
@@ -487,9 +488,10 @@ function readBody(route: Route): unknown {
 
 function recordMutation(scenario: ApiScenario, route: Route, pathname: string): unknown {
   const body = readBody(route);
-  const redacted = pathname.startsWith("/api/nl/diagnostics/") && body && typeof body === "object"
-    ? Object.fromEntries(Object.entries(body as Record<string, unknown>).filter(([key]) => key !== "apiKey"))
-    : body;
+  const redacted = pathname.startsWith("/api/nl/credentials/") ? undefined
+    : pathname.startsWith("/api/nl/diagnostics/") && body && typeof body === "object"
+      ? Object.fromEntries(Object.entries(body as Record<string, unknown>).filter(([key]) => key !== "apiKey"))
+      : body;
   scenario.mutations.push({ method: route.request().method(), path: pathname, body: redacted });
   return body;
 }
@@ -840,7 +842,7 @@ async function handleApiRequest(scenario: ApiScenario, route: Route, pathname: s
     if (action === "pause") {
       if (moduleId === snapshot.job.currentModuleId) updateJobState(snapshot, "paused", moduleId);
       else if (summary) summary.status = "paused";
-      else snapshot.modules.push({ module_id: moduleId, status: "paused", completed: 0, failed: 0, skipped: 0, total: 0, issue_count: 0 });
+      else snapshot.modules = [...snapshot.modules, { module_id: moduleId, status: "paused", completed: 0, failed: 0, skipped: 0, total: 0, issue_count: 0 }];
     } else if (moduleId === snapshot.job.currentModuleId) updateJobState(snapshot, "running", moduleId);
     else snapshot.modules = snapshot.modules.filter((module) => module.module_id !== moduleId);
     return fulfillJson(route, snapshot);
@@ -904,6 +906,24 @@ async function handleApiRequest(scenario: ApiScenario, route: Route, pathname: s
     return fulfillJson(route, { requeued: 0 });
   }
 
+  const runtimeMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/nl\/api-config$/);
+  if (runtimeMatch && method === "PUT") {
+    const snapshot = snapshotFor(scenario, decodeURIComponent(runtimeMatch[1]));
+    const request = body as import("../../src/api").NlApiConfigUpdate;
+    const profile = scenario.profiles.find(item => item.profileId === request.profileId);
+    if (!profile || (profile.revision ?? 1) !== request.expectedProfileRevision ||
+        (snapshot.job.apiConfigRevision ?? 0) !== request.expectedTaskRevision)
+      return fulfillJson(route, { detail: "api_task_revision_conflict" }, 409);
+    const next = { profileId: request.profileId, revision: request.expectedProfileRevision + 1, appliedAt: TIMESTAMP,
+      endpoint: request.endpoint, model: request.model, backupModel: request.backupModel,
+      credentialRef: request.credentialRef, jsonMode: request.jsonMode ?? "prompt_only",
+      providerLabel: request.providerLabel ?? "provider", policy: request.policy };
+    Object.assign(profile, next, { apiCredentialRef: next.credentialRef });
+    snapshot.job.apiRuntimePending = next;
+    snapshot.job.apiConfigRevision = request.expectedTaskRevision + 1;
+    return fulfillJson(route, { taskRevision: snapshot.job.apiConfigRevision,
+      profileRevision: profile.revision, apiRuntime: next, effective: "next_batch" });
+  }
   const manualNlBatchMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/nl\/manual-retry-batch$/);
   if (manualNlBatchMatch && method === "POST") {
     const parentJobId = decodeURIComponent(manualNlBatchMatch[1]);
@@ -986,17 +1006,33 @@ async function handleApiRequest(scenario: ApiScenario, route: Route, pathname: s
     return fulfillJson(route, { jobId, overlayDeleted: true });
   }
 
+  const copyProfile = pathname.match(/^\/api\/nl\/profiles\/([^/]+)\/copy$/);
+  if (copyProfile && method === "POST") {
+    const source = scenario.profiles.find(p => p.profileId === decodeURIComponent(copyProfile[1]));
+    const { profileId } = body as { profileId: string };
+    const saved = { ...source, profileId, revision: 1 } as NlProfile;
+    scenario.profiles.push(saved);
+    return fulfillJson(route, saved);
+  }
+
   const profileMatch = pathname.match(/^\/api\/nl\/profiles\/([^/]+)$/);
   if (profileMatch && method === "PUT") {
     const profileId = decodeURIComponent(profileMatch[1]);
-    const saved = { ...scenario.profiles[0], ...(body as object), profileId } as NlProfile;
-    scenario.profiles = [saved];
+    const original = scenario.profiles.find(p => p.profileId === profileId);
+    const saved = { ...original, ...(body as object), profileId, revision: (original?.revision ?? 0) + 1 } as NlProfile;
+    saved.apiCredentialRef = saved.credentialRef ?? saved.apiCredentialRef;
+    scenario.profiles = [...scenario.profiles.filter(p => p.profileId !== profileId), saved];
     return fulfillJson(route, saved);
   }
 
   const credentialMatch = pathname.match(/^\/api\/nl\/credentials\/([^/]+)$/);
   if (credentialMatch && method === "PUT") return fulfillJson(route, { stored: true });
-  if (credentialMatch && method === "DELETE") return fulfillJson(route, { deleted: true });
+  if (credentialMatch && method === "DELETE") {
+    for (const profile of scenario.profiles) {
+      if (profile.apiCredentialRef === decodeURIComponent(credentialMatch[1])) profile.hasCredential = false;
+    }
+    return fulfillJson(route, { deleted: true });
+  }
 
   scenario.unhandledApiRequests.push(key);
   await fulfillJson(route, { detail: `unhandled mock route: ${key}` }, 500);

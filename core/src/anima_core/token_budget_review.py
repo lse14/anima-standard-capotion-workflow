@@ -6,38 +6,66 @@ working annotation until a later explicit apply operation validates them again.
 """
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
-from typing import Callable, Mapping
+import re
+import threading
 import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterator, Mapping
 
 from anima_caption_format import normalize_annotation
 from anima_caption_format.normalizer import CaptionDisplayPolicy, FIELDS
 
 from .artist_prompt import known_artist_handle
-from .classify_overlay import ClassifyJsonError, parse_annotation_json
-from .contracts import NL_MOSS_CAPTION_PRESETS, NL_STANDARD_CAPTION_PRESETS, canonical_json, job_config_supports_token_budget
+from .annotation_json import ClassifyJsonError, parse_annotation_json, read_json_metadata
+from .contracts import NL_MOSS_CAPTION_PRESETS, NL_MOSS_PROMPT_VERSION, NL_STANDARD_CAPTION_PRESETS, canonical_json, job_config_supports_token_budget
 from .db import StateDatabase
+from .db_token_review import review_page
 from .launcher import WorkerLauncher, WorkerLaunchError
 from .overlay import BaselineView, OverlayError, OverlayLayout, WorkingAnnotationView
-from .path_safety import PathSafetyError, ensure_within
+from .path_safety import ImageIdentityError, PathSafetyError, checked_manifest_image
 from .nl_length import character_name
 from .nl_protocol import NlOutcomeV1
-from .nl_runner import DEFAULT_POLICY, build_short_rewrite_item, nl_http_attempt_budget
+from .nl_short_rewrite import build_short_rewrite_item
+from .nl_runtime import request_policy
 from .ocr_overlay import OcrWorkingSidecarView
 from .ocr_sidecar import OcrSidecarError, compact_ocr_context, parse_ocr_sidecar, with_llm_threshold
 from .stdio_transport import StdioJsonlTransport, StdioJsonlTransportError
 from .token_budget_overlay import TokenBudgetOverlayError, TokenBudgetOverlayWriter, TokenBudgetRecord
 from .token_budget_protocol import TokenBudgetOutcomeV1, TokenBudgetProtocolError, validate_token_budget_outcome
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .worker_protocol import MAX_FRAME_BYTES, ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REMOVABLE_FIELDS = ("quality", "environment", "tags", "appearance")
 _TOKENIZER_IDS = frozenset({"tokenizer-qwen3-0.6b-anima-v1", "tokenizer-qwen3-vl-4b-krea2-v1"})
 _NL_REVIEW_RESERVED = "nl_review_http_reserved"
+MAX_REVIEW_PAGE_BYTES = 4 * MAX_FRAME_BYTES
+_MAX_REVIEW_FILE = 2 * MAX_FRAME_BYTES
+_MAX_REWRITE_INPUT = 8 * MAX_FRAME_BYTES
+_MAX_REWRITE_JOURNAL = 64 * MAX_FRAME_BYTES
+
+# Requests use separate database handles in the desktop server. A concurrent page
+# read must not recover another handler's still-live apply as an interrupted one.
+_activity_lock = threading.Lock()
+_active_samples: set[tuple[Path, int]] = set()
+
+
+@contextmanager
+def _claim_samples(layout: OverlayLayout, sample_ids: list[int]) -> Iterator[bool]:
+    keys = {(layout.root, sample_id) for sample_id in sample_ids}
+    with _activity_lock:
+        acquired = _active_samples.isdisjoint(keys)
+        if acquired:
+            _active_samples.update(keys)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _activity_lock:
+                _active_samples.difference_update(keys)
 
 
 class TokenBudgetReviewError(RuntimeError):
@@ -129,7 +157,7 @@ def parse_overflow_review(value: object) -> OverflowReviewV1:
         "schemaVersion", "sampleId", "leaseId", "status", "originalTokens", "finalTokens",
         "removed", "maxTokens", "resourceId", "resourceFingerprint",
     }
-    if not isinstance(value, Mapping) or set(value) != expected or value.get("schemaVersion") != 1:
+    if not isinstance(value, Mapping) or set(value) != expected or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1:
         raise TokenBudgetReviewError("Token Budget overflow review fields are invalid")
     sample_id = value["sampleId"]
     lease_id = value["leaseId"]
@@ -146,7 +174,7 @@ def parse_overflow_review(value: object) -> OverflowReviewV1:
         or type(original) is not int or original < 0
         or type(final) is not int or final < 0
         or type(maximum) is not int or maximum < 1 or final <= maximum
-        or resource_id not in _TOKENIZER_IDS
+        or not isinstance(resource_id, str) or resource_id not in _TOKENIZER_IDS
         or not isinstance(fingerprint, str) or _SHA256.fullmatch(fingerprint) is None
         or not isinstance(removed, Mapping) or set(removed) != set(_REMOVABLE_FIELDS)
     ):
@@ -185,7 +213,7 @@ class TokenBudgetReviewService:
         except (OSError, OverlayError, ValueError) as exc:
             raise TokenBudgetReviewError("Token Budget review overlay is unavailable") from exc
         if job_config_supports_token_budget(job["config_schema_version"]) and job["status"] == "reviewing" and job["current_module_id"] == "token_budget":
-            self._recover_prepared_applies(job, layout)
+            self.recover_applies(job, layout)
             job = self.database.get_job(self.job_id)
         if (
             not job_config_supports_token_budget(job["config_schema_version"])
@@ -196,14 +224,14 @@ class TokenBudgetReviewService:
             raise TokenBudgetReviewError("Token Budget review is unavailable for this task")
         return job, layout
 
-    def _reset_prepared_apply_to_failed(self, sample_id: int, lease_id: str) -> None:
+    def _reset_apply_to_failed(self, sample_id: int, lease_id: str, *, status: str = "prepared") -> None:
         with self.database.transaction(immediate=True):
             self.database.connection.execute(
                 """UPDATE sample_state SET status='failed',lease_id=NULL,worker_instance_id=NULL,
                    lease_expires_at=NULL,prepared_artifact_relative_path=NULL,prepared_artifact_sha256=NULL,
                    updated_at=datetime('now') WHERE job_id=? AND sample_id=? AND current_module_id='token_budget'
-                   AND status IN ('leased','prepared') AND lease_id=? AND worker_instance_id='token-budget-review'""",
-                (self.job_id, sample_id, lease_id),
+                   AND status=? AND lease_id=? AND worker_instance_id='token-budget-review'""",
+                (self.job_id, sample_id, status, lease_id),
             )
 
     def _finalize_prepared_apply(
@@ -270,50 +298,44 @@ class TokenBudgetReviewService:
                 )
         return record
 
-    def _recover_leased_applies(self) -> None:
-        rows = list(self.database.connection.execute(
-            """SELECT sample_id,lease_id
-                 FROM sample_state WHERE job_id=? AND current_module_id='token_budget'
-                   AND status='leased' AND worker_instance_id='token-budget-review'
-                 ORDER BY sample_id LIMIT 500""",
-            (self.job_id,),
-        ))
-        for row in rows:
-            sample_id = int(row["sample_id"])
-            lease_id = row["lease_id"]
-            if not isinstance(lease_id, str):
-                continue
-            # A process died before SQLite reached prepared.  It cannot prove an
-            # annotation commit, so preserve any artifacts as diagnostics and retry from review.
-            self._reset_prepared_apply_to_failed(sample_id, lease_id)
+    def recover_applies(self, job: object, layout: OverlayLayout, *, before_scheduler: bool = False) -> None:
+        """Return abandoned review leases. Scheduler recovery owns prepared artifacts until source checks pass."""
+        cursor = 0
+        while True:
+            rows = list(self.database.connection.execute(
+                """SELECT sample_id,lease_id,status,prepared_artifact_relative_path,prepared_artifact_sha256
+                     FROM sample_state WHERE job_id=? AND current_module_id='token_budget' AND sample_id>?
+                       AND status IN ('leased','prepared') AND worker_instance_id='token-budget-review'
+                     ORDER BY sample_id LIMIT 500""",
+                (self.job_id, cursor),
+            ))
+            if not rows:
+                return
+            for row in rows:
+                cursor = int(row["sample_id"])
+                lease_id = row["lease_id"]
+                if not isinstance(lease_id, str):
+                    continue
+                with _claim_samples(layout, [cursor]) as acquired:
+                    if not acquired:
+                        if before_scheduler:
+                            raise TokenBudgetReviewConflictError("Token Budget review is still active")
+                        continue
+                    if row["status"] == "leased":
+                        # No prepared artifact was recorded before interruption.
+                        self._reset_apply_to_failed(cursor, lease_id, status="leased")
+                        continue
+                    if before_scheduler:
+                        continue
+                    self.recover_prepared_apply(
+                        job, layout, sample_id=cursor, lease_id=lease_id,
+                        prepared_relative_path=row["prepared_artifact_relative_path"],
+                        expected_sha256=row["prepared_artifact_sha256"],
+                    )
+            if len(rows) < 500:
+                return
 
-    def _recover_prepared_applies(self, job: object, layout: OverlayLayout) -> None:
-        self._recover_leased_applies()
-        rows = list(self.database.connection.execute(
-            """SELECT sample_id,lease_id,prepared_artifact_relative_path,prepared_artifact_sha256
-                 FROM sample_state WHERE job_id=? AND current_module_id='token_budget'
-                   AND status='prepared' AND worker_instance_id='token-budget-review'
-                 ORDER BY sample_id LIMIT 500""",
-            (self.job_id,),
-        ))
-        for row in rows:
-            sample_id = int(row["sample_id"])
-            lease_id = row["lease_id"]
-            if not isinstance(lease_id, str):
-                continue
-            try:
-                self._recover_prepared_apply(
-                    job,
-                    layout,
-                    sample_id=sample_id,
-                    lease_id=lease_id,
-                    prepared_relative_path=row["prepared_artifact_relative_path"],
-                    expected_sha256=row["prepared_artifact_sha256"],
-                )
-            except TokenBudgetReviewConflictError:
-                self._reset_prepared_apply_to_failed(sample_id, lease_id)
-
-    def _recover_prepared_apply(
+    def recover_prepared_apply(
         self,
         job: object,
         layout: OverlayLayout,
@@ -325,7 +347,7 @@ class TokenBudgetReviewService:
     ) -> str:
         """Finalize a review-owned apply without generic scheduler completion."""
         if not isinstance(prepared_relative_path, str) or not isinstance(expected_sha256, str):
-            self._reset_prepared_apply_to_failed(sample_id, lease_id)
+            self._reset_apply_to_failed(sample_id, lease_id)
             return "settled"
         writer = TokenBudgetOverlayWriter(
             self.database,
@@ -334,19 +356,18 @@ class TokenBudgetReviewService:
             self.job_id,
         )
         if not writer.recover_prepared(self.job_id, sample_id, prepared_relative_path, expected_sha256):
-            self._reset_prepared_apply_to_failed(sample_id, lease_id)
+            self._reset_apply_to_failed(sample_id, lease_id)
             return "settled"
         try:
             self._finalize_prepared_apply(job, layout, sample_id=sample_id, lease_id=lease_id)
         except TokenBudgetReviewConflictError:
-            self._reset_prepared_apply_to_failed(sample_id, lease_id)
+            self._reset_apply_to_failed(sample_id, lease_id)
         return "settled"
 
     @staticmethod
     def _read_review(layout: OverlayLayout, sample_id: int) -> OverflowReviewV1:
         try:
-            raw = layout.resource_path(f"token-budget\\reviews\\{sample_id}.json").read_bytes()
-            value = json.loads(raw.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            value = read_json_metadata(layout.resource_path(f"token-budget\\reviews\\{sample_id}.json"), _MAX_REVIEW_FILE)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
             raise TokenBudgetReviewError("Token Budget overflow review is unreadable") from exc
         review = parse_overflow_review(value)
@@ -378,13 +399,14 @@ class TokenBudgetReviewService:
         if not path.is_file():
             return None
         try:
-            value = json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            value = read_json_metadata(path, _MAX_REVIEW_FILE)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
             raise TokenBudgetReviewError("Token Budget rewrite proposal is unreadable") from exc
         if (
             not isinstance(value, dict) or set(value) != {"schemaVersion", "operationId", "proposal"}
-            or value.get("schemaVersion") != 1 or not isinstance(value.get("operationId"), str)
+            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1 or not isinstance(value.get("operationId"), str)
             or _SHA256.fullmatch(value["operationId"]) is None or not isinstance(value.get("proposal"), dict)
+            or type(value["proposal"].get("sampleId")) is not int or value["proposal"]["sampleId"] != sample_id
         ):
             raise TokenBudgetReviewError("Token Budget rewrite proposal is invalid")
         return value
@@ -395,7 +417,7 @@ class TokenBudgetReviewService:
         if not path.is_file():
             return None
         try:
-            value = json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            value = read_json_metadata(path, _MAX_REVIEW_FILE)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
             raise TokenBudgetReviewError("Token Budget proposal is unreadable") from exc
         expected = {
@@ -403,17 +425,17 @@ class TokenBudgetReviewService:
             "finalTokens", "removed", "annotation", "flatTextSha256", "maxTokens", "resourceId",
             "resourceFingerprint",
         }
-        if not isinstance(value, dict) or set(value) != expected or value.get("schemaVersion") != 1:
+        if not isinstance(value, dict) or set(value) != expected or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1:
             raise TokenBudgetReviewError("Token Budget proposal fields are invalid")
         if (
             value.get("sampleId") != sample_id
             or type(value.get("version")) is not int or value["version"] < 2
-            or value.get("status") not in {"within_budget", "trimmed", "overflow", "failed"}
+            or value.get("status") not in ("within_budget", "trimmed", "overflow", "failed")
             or not isinstance(value.get("baseAnnotationSha256"), str) or _SHA256.fullmatch(value["baseAnnotationSha256"]) is None
             or type(value.get("originalTokens")) is not int or value["originalTokens"] < 0
             or type(value.get("finalTokens")) is not int or value["finalTokens"] < 0
             or type(value.get("maxTokens")) is not int or value["maxTokens"] < 1
-            or value.get("resourceId") not in _TOKENIZER_IDS
+            or not isinstance(value.get("resourceId"), str) or value["resourceId"] not in _TOKENIZER_IDS
             or not isinstance(value.get("resourceFingerprint"), str) or _SHA256.fullmatch(value["resourceFingerprint"]) is None
         ):
             raise TokenBudgetReviewError("Token Budget proposal values are invalid")
@@ -631,48 +653,51 @@ class TokenBudgetReviewService:
             annotation,
             str(proposal["flatTextSha256"]),
         )
-        with self.database.transaction(immediate=True):
-            current = self._read_proposal(layout, sample_id)
-            if current is None or current["version"] != expected_version:
-                raise TokenBudgetReviewConflictError("Token Budget review version conflict")
-            _, current_digest = self._current_annotation(job, layout, sample_id, caption_format)
-            if current_digest != current["baseAnnotationSha256"]:
-                raise TokenBudgetReviewConflictError("Token Budget working annotation changed before apply")
-            issue = self.database.connection.execute(
-                """SELECT issue_id FROM issues WHERE job_id=? AND sample_id=? AND module_id='token_budget'
-                   AND code='token_budget_overflow' AND resolved_at IS NULL""",
-                (self.job_id, sample_id),
-            ).fetchone()
-            current_sample = self.database.get_sample_with_state(self.job_id, sample_id)
-            if issue is None:
-                raise TokenBudgetReviewConflictError("Token Budget overflow has already been resolved")
-            if current_sample["current_module_id"] != "token_budget" or current_sample["status"] != "failed":
-                raise TokenBudgetReviewConflictError("Token Budget sample state changed before apply")
-            self.database.connection.execute(
-                """UPDATE sample_state SET status='leased',lease_id=?,worker_instance_id='token-budget-review',
-                   lease_expires_at=NULL,prepared_artifact_relative_path=NULL,prepared_artifact_sha256=NULL,
-                   updated_at=datetime('now') WHERE job_id=? AND sample_id=? AND current_module_id='token_budget'
-                   AND status='failed'""",
-                (lease_id, self.job_id, sample_id),
-            )
-        try:
-            writer = TokenBudgetOverlayWriter(
-                self.database,
-                layout,
-                WorkingAnnotationView(BaselineView(Path(str(job["dataset_root"]))), layout),
-                self.job_id,
-            )
-            writer.prepare_and_commit(
-                sample_id=sample_id,
-                lease_id=lease_id,
-                annotation_key=str(current_sample["annotation_key"]),
-                outcome=trusted_outcome,
-                caption_format=caption_format,
-                max_tokens=review.maxTokens,
-            )
-            return self._finalize_prepared_apply(job, layout, sample_id=sample_id, lease_id=lease_id).to_dict()
-        except TokenBudgetOverlayError as exc:
-            raise TokenBudgetReviewError("Token Budget apply preparation failed") from exc
+        with _claim_samples(layout, [sample_id]) as acquired:
+            if not acquired:
+                raise TokenBudgetReviewConflictError("Token Budget sample is already being processed")
+            with self.database.transaction(immediate=True):
+                current = self._read_proposal(layout, sample_id)
+                if current is None or current["version"] != expected_version:
+                    raise TokenBudgetReviewConflictError("Token Budget review version conflict")
+                _, current_digest = self._current_annotation(job, layout, sample_id, caption_format)
+                if current_digest != current["baseAnnotationSha256"]:
+                    raise TokenBudgetReviewConflictError("Token Budget working annotation changed before apply")
+                issue = self.database.connection.execute(
+                    """SELECT issue_id FROM issues WHERE job_id=? AND sample_id=? AND module_id='token_budget'
+                       AND code='token_budget_overflow' AND resolved_at IS NULL""",
+                    (self.job_id, sample_id),
+                ).fetchone()
+                current_sample = self.database.get_sample_with_state(self.job_id, sample_id)
+                if issue is None:
+                    raise TokenBudgetReviewConflictError("Token Budget overflow has already been resolved")
+                if current_sample["current_module_id"] != "token_budget" or current_sample["status"] != "failed":
+                    raise TokenBudgetReviewConflictError("Token Budget sample state changed before apply")
+                self.database.connection.execute(
+                    """UPDATE sample_state SET status='leased',lease_id=?,worker_instance_id='token-budget-review',
+                       lease_expires_at=NULL,prepared_artifact_relative_path=NULL,prepared_artifact_sha256=NULL,
+                       updated_at=datetime('now') WHERE job_id=? AND sample_id=? AND current_module_id='token_budget'
+                       AND status='failed'""",
+                    (lease_id, self.job_id, sample_id),
+                )
+            try:
+                writer = TokenBudgetOverlayWriter(
+                    self.database,
+                    layout,
+                    WorkingAnnotationView(BaselineView(Path(str(job["dataset_root"]))), layout),
+                    self.job_id,
+                )
+                writer.prepare_and_commit(
+                    sample_id=sample_id,
+                    lease_id=lease_id,
+                    annotation_key=str(current_sample["annotation_key"]),
+                    outcome=trusted_outcome,
+                    caption_format=caption_format,
+                    max_tokens=review.maxTokens,
+                )
+                return self._finalize_prepared_apply(job, layout, sample_id=sample_id, lease_id=lease_id).to_dict()
+            except TokenBudgetOverlayError as exc:
+                raise TokenBudgetReviewError("Token Budget apply preparation failed") from exc
 
     def _rewrite_ocr_context(
         self,
@@ -703,35 +728,37 @@ class TokenBudgetReviewService:
 
     def _short_rewrite_budget(self, job: object, nl: Mapping[str, object]) -> tuple[int, int]:
         """Return the frozen task allowance and the per-sample retry ceiling."""
-        configured = nl.get("apiPolicy", {})
-        if not isinstance(configured, Mapping) or set(configured) - set(DEFAULT_POLICY):
-            raise TokenBudgetReviewError("frozen v6 NL API policy is invalid")
-        policy = {name: configured.get(name, default) for name, default in DEFAULT_POLICY.items()}
-        maximum = policy["maxHttpAttempts"]
-        if "maxHttpAttempts" not in configured:
-            maximum = max(1, nl_http_attempt_budget(int(job["sample_count"])))
-        main_attempts = policy["mainAttempts"]
-        backup_attempts = policy["backupAttempts"]
-        backup_enabled = policy["backupEnabled"]
+        runtime = self.database.get_runtime_evidence(self.job_id).get("_nlApiRuntime")
+        try:
+            policy = request_policy(
+                nl.get("apiPolicy", {}), batch_size=1, sample_count=int(job["sample_count"]),
+                overrides=runtime.get("policy") if isinstance(runtime, dict) else None,
+            )
+        except ValueError as exc:
+            raise TokenBudgetReviewError("frozen NL API policy is invalid") from exc
         extra = job["api_budget_extra"]
-        if (
-            type(maximum) is not int or not 1 <= maximum <= 10_000_000
-            or type(main_attempts) is not int or not 1 <= main_attempts <= 3
-            or type(backup_attempts) is not int or not 1 <= backup_attempts <= 2
-            or type(backup_enabled) is not bool
-            or type(extra) is not int or extra < 0
-        ):
-            raise TokenBudgetReviewError("frozen v6 NL API policy is invalid")
-        return maximum + extra, main_attempts + (backup_attempts if backup_enabled else 0)
+        if type(extra) is not int or extra < 0:
+            raise TokenBudgetReviewError("additional NL API budget is invalid")
+        attempts = int(policy["mainAttempts"]) + (int(policy["backupAttempts"]) if policy["backupEnabled"] else 0)
+        return int(policy["maxHttpAttempts"]) + extra, attempts
 
-    def _reserve_short_rewrite_attempts(self, *, maximum: int, per_sample: int) -> int:
+    def _reserve_short_rewrite_attempts(
+        self, *, maximum: int, per_sample: int, waiting: int, start: Callable[[], None] | None,
+    ) -> int:
         with self.database.transaction(immediate=True):
+            job = self.database.get_job(self.job_id)
+            if job["status"] != "reviewing" or job["current_module_id"] != "token_budget":
+                raise TokenBudgetReviewConflictError("Token Budget review is no longer active")
             used = self.database.module_diagnostic_count(self.job_id, "nl", "nl_http_attempts")
             reserved = self.database.module_diagnostic_count(self.job_id, "nl", _NL_REVIEW_RESERVED)
             remaining = maximum - used - reserved
-            if remaining < 1:
+            if remaining <= waiting:
                 raise TokenBudgetReviewError("NL HTTP attempt budget is exhausted")
-            allowance = min(remaining, per_sample)
+            # Cover at least one attempt per selected sample. Do not leave a
+            # request_started marker when no HTTP attempt can even be reserved.
+            allowance = min(remaining - waiting, per_sample)
+            if start is not None:
+                start()
             self.database.increment_module_diagnostic(
                 self.job_id, "nl", _NL_REVIEW_RESERVED, severity="info", amount=allowance,
             )
@@ -769,6 +796,23 @@ class TokenBudgetReviewService:
         ):
             raise TokenBudgetReviewError("Token Budget rewrite selection is invalid")
         job, layout = self._job_and_layout()
+        with _claim_samples(layout, sample_ids) as acquired:
+            if not acquired:
+                raise TokenBudgetReviewConflictError("Token Budget selection is already being processed")
+            return self._rewrite_selected(job, layout, sample_ids, expected_versions)
+
+    @staticmethod
+    def _rewrite_image(job: object, row: object) -> str:
+        try:
+            return str(checked_manifest_image(Path(str(job["dataset_root"])), row, check_readable=True))
+        except PathSafetyError as exc:
+            raise TokenBudgetReviewError("Token Budget rewrite image path is invalid") from exc
+        except (ImageIdentityError, OSError) as exc:
+            raise TokenBudgetReviewConflictError("Token Budget rewrite image changed or is unavailable") from exc
+
+    def _rewrite_selected(
+        self, job: object, layout: OverlayLayout, sample_ids: list[int], expected_versions: dict[str, int],
+    ) -> dict[str, object]:
         try:
             config = json.loads(str(job["config_json"]))
             nl = config["nl"]
@@ -780,6 +824,8 @@ class TokenBudgetReviewService:
             ocr = config.get("ocr")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise TokenBudgetReviewError("frozen v6 NL configuration is invalid") from exc
+        if nl.get("promptVersion") == NL_MOSS_PROMPT_VERSION or nl["captionPreset"] in NL_MOSS_CAPTION_PRESETS:
+            raise TokenBudgetReviewError("MOSS sidecars cannot replace standard NL text. Edit and recount the annotation instead.")
         maximum_attempts, per_sample_attempts = self._short_rewrite_budget(job, nl)
         operation_input = {
             "jobId": self.job_id, "configHash": str(job["config_hash"]),
@@ -790,7 +836,7 @@ class TokenBudgetReviewService:
         operation_path = layout.resource_path(self._rewrite_relative(operation_id))
         if operation_path.is_file():
             try:
-                previous = json.loads(operation_path.read_text(encoding="utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                previous = read_json_metadata(operation_path, _MAX_REWRITE_JOURNAL)
             except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
                 raise TokenBudgetReviewError("Token Budget rewrite operation is unreadable") from exc
             if not isinstance(previous, dict) or previous.get("operationId") != operation_id:
@@ -805,7 +851,8 @@ class TokenBudgetReviewService:
             raise TokenBudgetReviewError("Token Budget rewrite outcome is unknown and will not be retried automatically")
         if self._rewriter is None:
             raise TokenBudgetReviewError("Token Budget short rewrite runner is unavailable")
-        prepared_items: list[tuple[int, dict[str, object], dict[str, object], str]] = []
+        prepared_items: list[tuple[int, dict[str, object], dict[str, object], str, object]] = []
+        input_size = 0
         for sample_id in sorted(sample_ids):
             row = self.database.get_sample_with_state(self.job_id, sample_id)
             if not bool(row["in_processing_scope"]):
@@ -820,17 +867,10 @@ class TokenBudgetReviewService:
             if row["current_module_id"] not in {None, "token_budget"} or row["status"] not in {"pending", "failed"}:
                 raise TokenBudgetReviewConflictError("Token Budget rewrite sample state changed")
             preset = str(nl["captionPreset"])
-            primary = character_name(str(row["relative_image_path"])) if preset in {"character", "moss-character"} else None
+            primary = character_name(str(row["relative_image_path"])) if preset == "character" else None
             context = dict(current)
             context["nl"] = ""
-            try:
-                image = ensure_within(
-                    Path(str(job["dataset_root"])),
-                    Path(str(job["dataset_root"])) / str(row["relative_image_path"]),
-                )
-                image_path = str(image) if image.is_file() else None
-            except PathSafetyError as exc:
-                raise TokenBudgetReviewError("Token Budget rewrite image path is invalid") from exc
+            image_path = self._rewrite_image(job, row)
             try:
                 raw_artist = current.get("artist", "")
                 injection = nl.get("artistInjection") if isinstance(nl, dict) else None
@@ -858,8 +898,11 @@ class TokenBudgetReviewService:
                 )
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise TokenBudgetReviewError("Token Budget rewrite request is invalid") from exc
-            prepared_items.append((sample_id, item, current, base_digest))
-        base_digests = {str(sample_id): digest for sample_id, _, _, digest in prepared_items}
+            input_size += encoded_item_bytes(item) + encoded_item_bytes(current)
+            if input_size > _MAX_REWRITE_INPUT:
+                raise TokenBudgetReviewError("Selected text exceeds 8 MiB. Select fewer samples.")
+            prepared_items.append((sample_id, item, current, base_digest, row))
+        base_digests = {str(sample_id): digest for sample_id, _, _, digest, _ in prepared_items}
 
         def write_operation(status: str, http_attempts: int, *, proposals: list[dict[str, object]] | None = None) -> None:
             value: dict[str, object] = {
@@ -875,13 +918,25 @@ class TokenBudgetReviewService:
                 value["proposals"] = proposals
             layout.write_resource(self._rewrite_relative(operation_id), (canonical_json(value) + "\n").encode("utf-8"))
 
-        write_operation("request_started", 0)
+        def start() -> None:
+            if operation_path.exists():
+                raise TokenBudgetReviewConflictError("Token Budget rewrite was already claimed")
+            write_operation("request_started", 0)
+
         proposals: list[dict[str, object]] = []
         attempts = 0
-        for sample_id, item, current, base_digest in prepared_items:
+        for index, (sample_id, item, current, base_digest, row) in enumerate(prepared_items):
+            try:
+                self._rewrite_image(job, row)
+            except (TokenBudgetReviewError, TokenBudgetReviewConflictError):
+                if index:
+                    write_operation("conflict", attempts)
+                raise
             allowance = self._reserve_short_rewrite_attempts(
                 maximum=maximum_attempts,
                 per_sample=per_sample_attempts,
+                waiting=len(prepared_items) - index - 1,
+                start=start if index == 0 else None,
             )
             try:
                 raw_rewrite = self._call_short_rewriter(item, allowance=allowance)
@@ -900,7 +955,7 @@ class TokenBudgetReviewService:
                     or raw_rewrite.retriable
                     or not isinstance(raw_rewrite.nl, str)
                     or not raw_rewrite.nl
-                    or outcome_attempts != raw_rewrite.httpAttempts
+                    or outcome_attempts != raw_rewrite.httpAttempts or outcome_attempts > allowance
                     or outcome_attempts > allowance
                 ):
                     self._settle_short_rewrite_attempts(reserved=allowance, charged=allowance)
@@ -919,6 +974,11 @@ class TokenBudgetReviewService:
                 attempts += allowance
                 write_operation("outcome_unknown", attempts)
                 raise TokenBudgetReviewError("Token Budget short rewrite has an unknown outcome")
+            try:
+                self._rewrite_image(job, row)
+            except (TokenBudgetReviewError, TokenBudgetReviewConflictError):
+                write_operation("conflict", attempts)
+                raise
             _, current_digest = self._current_annotation(job, layout, sample_id, caption_format)
             if current_digest != base_digest:
                 write_operation("conflict", attempts)
@@ -950,28 +1010,17 @@ class TokenBudgetReviewService:
         if type(limit) is not int or not 1 <= limit <= 500 or (after_sample_id is not None and (type(after_sample_id) is not int or after_sample_id < 1)):
             raise TokenBudgetReviewError("Token Budget review page is invalid")
         job, layout = self._job_and_layout()
-        predicate = "" if after_sample_id is None else " AND issue.sample_id>?"
-        parameters: list[object] = [self.job_id]
-        if after_sample_id is not None:
-            parameters.append(after_sample_id)
-        parameters.append(limit)
-        rows = list(self.database.connection.execute(
-            """SELECT issue.sample_id,sample.relative_image_path
-                 FROM issues AS issue JOIN samples AS sample
-                   ON sample.job_id=issue.job_id AND sample.sample_id=issue.sample_id
-                WHERE issue.job_id=? AND issue.module_id='token_budget'
-                  AND issue.code='token_budget_overflow' AND issue.resolved_at IS NULL
-                  AND issue.blocking=1 AND sample.in_processing_scope=1""" + predicate + " ORDER BY issue.sample_id LIMIT ?",
-            parameters,
-        ))
+        with self.database.transaction() as connection:
+            rows, target_count = review_page(connection, self.job_id, after_sample_id, limit)
         items: list[dict[str, object]] = []
-        for row in rows:
+        page_bytes = 0
+        for row in rows[:limit]:
             review = self._read_review(layout, int(row["sample_id"]))
             caption_format, _ = self._frozen_config(job, review)
             annotation, _ = self._current_annotation(job, layout, review.sampleId, caption_format)
             proposal = self._read_proposal(layout, review.sampleId)
             rewrite_proposal = self._read_rewrite_proposal(layout, review.sampleId)
-            items.append({
+            item = {
                 "sampleId": review.sampleId,
                 "relativeImagePath": str(row["relative_image_path"]),
                 "review": {
@@ -984,17 +1033,14 @@ class TokenBudgetReviewService:
                 "annotation": annotation,
                 "proposal": proposal,
                 "rewriteProposal": rewrite_proposal,
-            })
-        target_count = int(self.database.connection.execute(
-            """SELECT COUNT(*) FROM issues AS issue JOIN samples AS sample
-                   ON sample.job_id=issue.job_id AND sample.sample_id=issue.sample_id
-                 WHERE issue.job_id=? AND issue.module_id='token_budget'
-                   AND issue.code='token_budget_overflow' AND issue.resolved_at IS NULL
-                   AND issue.blocking=1 AND sample.in_processing_scope=1""",
-            (self.job_id,),
-        ).fetchone()[0])
+            }
+            size = encoded_item_bytes(item)
+            if items and page_bytes + size > MAX_REVIEW_PAGE_BYTES:
+                break
+            items.append(item)
+            page_bytes += size
         return {
             "items": items,
             "targetCount": target_count,
-            "nextAfterSampleId": int(rows[-1]["sample_id"]) if len(rows) == limit else None,
+            "nextAfterSampleId": items[-1]["sampleId"] if len(rows) > len(items) else None,
         }

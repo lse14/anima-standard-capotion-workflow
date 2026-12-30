@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "core" / "src"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "shared" / "anima_dictionary"))
 sys.path.insert(0, str(REPOSITORY_ROOT / "workers" / "caption" / "src"))
 
 from anima_caption_worker.model import (

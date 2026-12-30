@@ -4,16 +4,19 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Iterable, Iterator
 from typing import Mapping, Protocol
 
+from .annotation_json import AnnotationTooLargeError, ClassifyJsonError, parse_annotation_object
+from .annotation_publication import publish_annotations
 from .contracts import CURRENT_JOB_CONFIG_SCHEMA_VERSION, SampleIssue, WorkLease, sha256_json
 from .db import StateDatabase
 from .overlay import WorkingAnnotationView
-from .scheduler import BoundedScheduler, SchedulerError
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
 from .stdio_transport import StdioJsonlTransportError
 from .token_budget_overlay import TokenBudgetOverlayError, TokenBudgetOverlayWriter
 from .token_budget_protocol import TokenBudgetProtocolError, validate_token_budget_outcome
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .worker_protocol import MAX_BATCH_BYTES, ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 RUNTIME_ID = "token-budget"
@@ -26,28 +29,18 @@ class TokenBudgetTransport(Protocol):
 
 # The stdio transport rejects any frame above 1 MiB, so a batch has to be split
 # by serialized size rather than by sample count alone.
-MAX_REQUEST_BYTES = 900_000
+MAX_REQUEST_BYTES = MAX_BATCH_BYTES
 
 
 class TokenBudgetRunnerError(RuntimeError):
     pass
 
 
-def split_request_batches(items: list[tuple[object, object, dict[str, object]]], limit: int = MAX_REQUEST_BYTES) -> list[list[tuple[object, object, dict[str, object]]]]:
+def split_request_batches(
+    items: Iterable[tuple[object, object, dict[str, object]]], limit: int = MAX_REQUEST_BYTES,
+) -> Iterator[list[tuple[object, object, dict[str, object]]]]:
     """Group request items so each serialized process_batch frame fits the transport limit."""
-    batches: list[list[tuple[object, object, dict[str, object]]]] = []
-    current: list[tuple[object, object, dict[str, object]]] = []
-    size = 0
-    for item in items:
-        encoded = len(json.dumps(item[2], ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")) + 1
-        if current and size + encoded > limit:
-            batches.append(current)
-            current, size = [], 0
-        current.append(item)
-        size += encoded
-    if current:
-        batches.append(current)
-    return batches
+    yield from sized_batches(((encoded_item_bytes(item[2]), item) for item in items), limit)
 
 
 class TokenBudgetRunner:
@@ -132,6 +125,22 @@ class TokenBudgetRunner:
             message=message, attempt=lease.attempt, repairStartModule="token_budget",
         ))
 
+    def _request_items(self, active: list[WorkLease], rows: list[object]):
+        for lease, row in zip(active[:], rows, strict=True):
+            try:
+                annotation = parse_annotation_object(self.view.read(str(row["annotation_key"]), ".json"))
+                if annotation is None:
+                    raise ClassifyJsonError("missing working annotation")
+            except (ClassifyJsonError, OSError) as exc:
+                if isinstance(exc, AnnotationTooLargeError):
+                    code, message = "token_budget_annotation_too_large", "Token Budget annotation exceeds the input limit"
+                else:
+                    code, message = "token_budget_input_invalid", "Token Budget working annotation is invalid or unavailable"
+                self._issue(lease, row, code=code, message=message)
+                active.remove(lease)
+                continue
+            yield lease, row, {"schemaVersion": 1, "sampleId": lease.sampleId, "leaseId": lease.leaseId, "annotation": annotation}
+
     def _prepare_batch(self, active: list[WorkLease], rows: list[object], outcomes: object, caption_format: Mapping[str, object], max_tokens: int) -> list[tuple[WorkLease, object, object]]:
         if not isinstance(outcomes, list) or len(outcomes) != len(active):
             raise TokenBudgetRunnerError("Token Budget batch result is invalid")
@@ -150,14 +159,12 @@ class TokenBudgetRunner:
         # This pass does not write. A malformed envelope therefore has no partial effect.
         validated: list[tuple[WorkLease, object, object]] = []
         for lease, row, outcome in mapped:
-            original_bytes = self.view.read(str(row["annotation_key"]), ".json")
-            if original_bytes is None:
-                validated.append((lease, row, TokenBudgetProtocolError("working annotation is missing")))
-                continue
             try:
-                original = json.loads(original_bytes.decode("utf-8-sig"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                original = parse_annotation_object(self.view.read(str(row["annotation_key"]), ".json"))
+                if original is None:
+                    raise ClassifyJsonError("working annotation is missing")
                 validated.append((lease, row, validate_token_budget_outcome(outcome, expected_sample_id=lease.sampleId, expected_lease_id=str(lease.leaseId), original_annotation=original, caption_format=caption_format, max_tokens=max_tokens)))
-            except (UnicodeError, json.JSONDecodeError, ValueError, TokenBudgetProtocolError) as exc:
+            except (OSError, ValueError, RecursionError):
                 validated.append((lease, row, TokenBudgetProtocolError("working annotation is invalid")))
         return validated
 
@@ -169,12 +176,14 @@ class TokenBudgetRunner:
         try:
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return str(job["status"])
                 if job["status"] != "running" or job["current_module_id"] != "token_budget":
                     raise TokenBudgetRunnerError("Token Budget module is not active")
                 active = self.scheduler.claim_batch(self.job_id, "token_budget", self.worker_instance_id, config_hash)
                 if not active:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return stopped
                     if self.database.count_module_unsettled(self.job_id, "token_budget"):
                         raise TokenBudgetRunnerError("Token Budget has unsettled work")
                     summary = self.database.module_summary(self.job_id, "token_budget")
@@ -182,12 +191,11 @@ class TokenBudgetRunner:
                 rows = [self.database.get_leased_sample(self.job_id, "token_budget", lease.sampleId, lease_id=str(lease.leaseId), worker_instance_id=self.worker_instance_id) for lease in active]
                 if not self._hello_done:
                     self._hello(config_hash, section)
-                items = [
-                    (lease, row, {"schemaVersion": 1, "sampleId": lease.sampleId, "leaseId": lease.leaseId, "annotation": json.loads(self.view.read(str(row["annotation_key"]), ".json") or b"null")})
-                    for lease, row in zip(active, rows, strict=True)
-                ]
                 cancelled = False
-                for chunk in split_request_batches(items):
+                for chunk in split_request_batches(self._request_items(active, rows)):
+                    if self.database.get_job(self.job_id)["status"] in QUEUE_STOP_STATUSES:
+                        cancelled = True
+                        break
                     if len(chunk) == 1:
                         encoded = len(json.dumps(chunk[0][2], ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
                         if encoded > MAX_REQUEST_BYTES:
@@ -203,7 +211,7 @@ class TokenBudgetRunner:
                     chunk_rows = [row for _, row, _ in chunk]
                     prepared = self._prepare_batch(chunk_leases, chunk_rows, payload.get("outcomes"), caption_format, max_tokens)
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         cancelled = True
                         break
                     try:
@@ -214,6 +222,7 @@ class TokenBudgetRunner:
                             )
                     except (KeyError, ValueError) as exc:
                         raise TokenBudgetRunnerError("Token Budget worker response lease is stale") from exc
+                    writes = []
                     for lease, row, value in prepared:
                         if isinstance(value, TokenBudgetProtocolError):
                             self._issue(lease, row, code="token_budget_protocol_violation", message="Token Budget worker outcome failed validation")
@@ -223,9 +232,12 @@ class TokenBudgetRunner:
                             writer.write_overflow_review(sample_id=lease.sampleId, lease_id=str(lease.leaseId), original_tokens=int(value.original_tokens), final_tokens=int(value.final_tokens), removed=value.removed or {}, max_tokens=max_tokens, resource_id=str(section["resourceId"]), resource_fingerprint=str(section["resourceFingerprint"]))
                             self._issue(lease, row, code="token_budget_overflow", message="Token Budget exceeded the frozen maximum")
                         else:
-                            writer.prepare_and_commit(sample_id=lease.sampleId, lease_id=str(lease.leaseId), annotation_key=str(row["annotation_key"]), outcome=value, caption_format=caption_format, max_tokens=max_tokens)
-                            self.scheduler.complete(lease)
+                            writes.append(writer.plan_write(
+                                lease, str(row["annotation_key"]), value, caption_format, max_tokens,
+                            ))
+                            continue
                         active.remove(lease)
+                    publish_annotations(self.scheduler, writer.layout, writes, settled=active.remove)
                 if cancelled:
                     job = self.database.get_job(self.job_id)
                     for lease in active:

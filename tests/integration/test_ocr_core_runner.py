@@ -16,6 +16,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core" / "src"))
 
+from anima_core.annotation_json import serialize_annotation_json
 from anima_core.contracts import JobConfig
 from anima_core.contracts import SampleIssue
 from anima_core.db import StateDatabase
@@ -462,6 +463,11 @@ class OcrCoreRunnerIntegrationTests(unittest.TestCase):
             dataset.mkdir()
             Image.new("RGB", (8, 6), "white").save(dataset / "retry.png")
             Image.new("RGB", (8, 6), "black").save(dataset / "untouched.png")
+            untouched = (dataset / "untouched.png").read_bytes()
+            repaired = {
+                "quality": [], "count": "solo", "character": "", "series": "", "artist": "",
+                "appearance": [], "tags": ["smile"], "environment": [], "nl": "The image is white.",
+            }
             config = JobConfig(
                 workMode="in_place",
                 overwriteMode="incremental",
@@ -481,8 +487,15 @@ class OcrCoreRunnerIntegrationTests(unittest.TestCase):
             transport = _FakeOcrTransport()
 
             def run_active(database, scheduler, job_id, module_id, frozen):
-                if module_id == "ocr":
+                if module_id in {"ocr", "export"}:
+                    if module_id == "export":
+                        self.assertIsNone(database.page_issues(parent_id, limit=1)[0]["resolved_at"])
                     return original_run_active(database, scheduler, job_id, module_id, frozen)
+                # Keep NL local. Real export and the directory swap must finish
+                # before any issue can be closed on the parent.
+                self.assertEqual("nl", module_id)
+                layout = OverlayLayout.open_existing(str(database.get_job(job_id)["overlay_root"]), job_id)
+                layout.write_annotation("retry", ".json", serialize_annotation_json(repaired))
                 return self._complete_current_module(database, scheduler, job_id, module_id)
 
             try:
@@ -544,13 +557,12 @@ class OcrCoreRunnerIntegrationTests(unittest.TestCase):
                     database.close()
                 self.assertTrue(preparation.release_lock_for_repair(parent_id))
                 repair_job = repair.prepare(parent_id)
-                with patch("anima_core.pipeline.ExportCommitCoordinator.commit", return_value=None):
-                    pipeline._spawn_ocr_transport = lambda runtime_id: transport  # type: ignore[method-assign]
-                    pipeline._run_active_module = run_active  # type: ignore[method-assign]
-                    pipeline.start(repair_job.repairJobId)
-                    deadline = time.monotonic() + 10.0
-                    while pipeline.is_running(repair_job.repairJobId) and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                pipeline._spawn_ocr_transport = lambda runtime_id: transport  # type: ignore[method-assign]
+                pipeline._run_active_module = run_active  # type: ignore[method-assign]
+                pipeline.start(repair_job.repairJobId)
+                deadline = time.monotonic() + 90.0
+                while pipeline.is_running(repair_job.repairJobId) and time.monotonic() < deadline:
+                    time.sleep(0.01)
                 self.assertFalse(pipeline.is_running(repair_job.repairJobId))
                 database = StateDatabase.open(root / "state.db")
                 try:
@@ -569,6 +581,10 @@ class OcrCoreRunnerIntegrationTests(unittest.TestCase):
                     self.assertEqual("completed", summaries["export"])
                     parent_issue = database.page_issues(parent_id, limit=1)[0]
                     self.assertIsNotNone(parent_issue["resolved_at"])
+                    self.assertEqual("succeeded", database.get_job(repair_job.repairJobId)["status"])
+                    self.assertEqual(repaired, json.loads((dataset / "retry.json").read_text(encoding="utf-8")))
+                    self.assertEqual(untouched, (dataset / "untouched.png").read_bytes())
+                    self.assertFalse((dataset / "untouched.json").exists())
                     self.assertEqual(1, transport.process_calls)
                 finally:
                     database.close()

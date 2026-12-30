@@ -22,7 +22,7 @@ from anima_core.db import StateDatabase
 from anima_core.job_preflight import JobPreparationService
 from anima_core.overlay import BaselineView, OverlayLayout, WorkingAnnotationView
 from anima_core.scheduler import BoundedScheduler
-from anima_core.token_budget_runner import TokenBudgetRunner, TokenBudgetRunnerError
+from anima_core.token_budget_runner import TokenBudgetRunner, TokenBudgetRunnerError, split_request_batches
 from anima_core.worker_protocol import ProtocolEnvelopeV1
 import test_job_preflight as _preflight_support
 
@@ -35,19 +35,24 @@ class TokenBudgetRunnerContractTests(unittest.TestCase):
         )
 
     def _runner(
-        self, root: Path, status: str, *, schema_version: int = 10,
+        self, root: Path, status: str, *, schema_version: int = 10, invalid: bytes | None = None,
     ) -> tuple[StateDatabase, JobPreparationService, str, TokenBudgetRunner]:
         dataset = root / "dataset"
         dataset.mkdir()
         Image.new("RGB", (2, 2), "white").save(dataset / "image.png")
         annotation = {"quality": [], "count": "solo", "character": "", "series": "", "artist": "", "appearance": [], "tags": ["ok"], "environment": [], "nl": ""}
         (dataset / "image.json").write_bytes(serialize_annotation_json(annotation))
+        if invalid is not None:
+            Image.new("RGB", (2, 2), "black").save(dataset / "bad.png")
+            (dataset / "bad.json").write_bytes(invalid)
         config = JobConfig(schemaVersion=schema_version, workMode="in_place", overwriteMode="incremental", sourceRoot=str(dataset))
         config.caption["enabled"] = config.classify["enabled"] = config.replace["enabled"] = config.ocr["enabled"] = config.nl["enabled"] = config.dropout["enabled"] = False
         # This fixture exercises Token Budget itself; explicitly opt into
         # rebuilding the existing JSON so incremental preservation does not
         # short-circuit the worker before its safety assertions run.
         config.classify["overwriteJson"] = True
+        if invalid is not None:
+            config.moduleBatchSize["tokenBudget"] = 2
         config.countReview["enabled"] = False  # type: ignore[index]
         catalog, _ = _preflight_support._write_test_resource_library(root, include_ocr=False)
         _preflight_support.JobPreflightTests._write_tokenizer_resource(catalog.root, context_limit=512)
@@ -59,7 +64,7 @@ class TokenBudgetRunnerContractTests(unittest.TestCase):
         job_id = preparation.preflight(config.to_dict()).jobId
         preparation.confirm_workspace(job_id, confirmed=True, confirmed_rebuild=False)
         database = StateDatabase.open(root / "state.db")
-        scheduler = BoundedScheduler(database, lease_id_factory=lambda: "lease-1")
+        scheduler = BoundedScheduler(database, lease_id_factory=None if invalid is not None else lambda: "lease-1")
         for module_id in ("caption", "classify", "replace", "ocr", "nl", "count_review", "dropout"):
             scheduler.start_module(job_id, module_id, enabled=False, profile="e621")
         scheduler.start_module(job_id, "token_budget", enabled=True, profile="e621")
@@ -92,6 +97,47 @@ class TokenBudgetRunnerContractTests(unittest.TestCase):
 
         runner = TokenBudgetRunner(database, scheduler, Transport(), WorkingAnnotationView(BaselineView(dataset), layout), job_id=job_id, worker_instance_id="worker")
         return database, preparation, job_id, runner
+
+    def test_request_split_emits_the_first_chunk_without_loading_all_annotations(self):
+        consumed = []
+
+        def inputs():
+            for i in range(500):
+                consumed.append(i)
+                yield i, None, {"text": "x" * 60}
+
+        chunks = iter(split_request_batches(inputs(), limit=100))
+        self.assertEqual(0, next(chunks)[0][0])
+        self.assertLessEqual(len(consumed), 2)
+        self.assertEqual(list(range(1, 500)), [row[0] for chunk in chunks for row in chunk])
+
+    def test_safe_string_to_array_conversions_are_left_to_the_shared_tokenizer_normalizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service, job_id, runner = self._runner(Path(tmp), "within_budget")
+            try:
+                (Path(tmp) / "dataset/image.json").write_bytes(b'{"tags":"cat, dog"}')
+                leases = runner.scheduler.claim_batch(job_id, "token_budget", "worker", db.get_job(job_id)["config_hash"])
+                items = list(runner._request_items(leases, db.page_samples(job_id)))
+                self.assertEqual([{"tags": "cat, dog"}], [payload["annotation"] for _, _, payload in items])
+            finally:
+                db.close()
+                service.close()
+
+    def test_invalid_annotation_only_fails_its_own_lease(self):
+        for data in (b"{bad", b'{"tags":[],"tags":["x"]}', b'{"extra":1e999}', br'{"tags":["\ud800"]}',
+                     b'{"extra":' + b"[" * 2000 + b"]" * 2000 + b"}", b" " * 2_000_000):
+            with self.subTest(length=len(data)), tempfile.TemporaryDirectory() as temporary:
+                db, service, job_id, runner = self._runner(Path(temporary), "within_budget", invalid=data)
+                try:
+                    self.assertEqual("completed_with_issues", runner.run())
+                    self.assertEqual("failed", db.get_sample_state(job_id, 1)["status"])
+                    self.assertEqual("completed", db.get_sample_state(job_id, 2)["status"])
+                    self.assertEqual([1], [row["sample_id"] for row in db.page_issues(job_id)])
+                    self.assertEqual(0, db.count_in_flight(job_id))
+                    self.assertEqual(data, (Path(temporary) / "dataset/bad.json").read_bytes())
+                finally:
+                    db.close()
+                    service.close()
 
     def test_v10_overflow_is_settled_once_as_a_blocking_issue_without_annotation(self) -> None:
         for schema_version in (10,):

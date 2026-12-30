@@ -95,7 +95,9 @@ def _parse_object(raw: bytes) -> tuple[dict[str, object] | None, tuple[FieldErro
         return None, (FieldError("json_missing_or_blank"),)
     try:
         value = json.loads(text, object_pairs_hook=_object_without_duplicates, parse_constant=_reject_constant)
-    except (json.JSONDecodeError, ValueError):
+        if "\\ud" in text or "\\uD" in text:
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
         return None, (FieldError("json_syntax_invalid"),)
     if not isinstance(value, dict):
         return None, (FieldError("json_root_not_object"),)
@@ -128,7 +130,8 @@ def _normalize_array(field: str, value: object, conversions: dict[str, int]) -> 
     errors: list[FieldError] = []
     for item in source:
         if not isinstance(item, str):
-            errors.append(FieldError("array_element_type_invalid", field))
+            if not errors:
+                errors.append(FieldError("array_element_type_invalid", field))
             continue
         for part in _split_array_items(item):
             key = part.casefold()

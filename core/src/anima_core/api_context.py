@@ -7,13 +7,18 @@ from typing import Callable
 from fastapi import HTTPException
 
 from .credentials import DpapiCredentialStore
+from .file_progress import FileProgress, Report
 from .job_preflight import JobPreparationService
+from .lifecycle import JobOperationBusy, JobOperations
+from .locks import DatasetLockError
+from .overlay import OverlayError
 from .nl_profiles import NlApiProfileStore
 from .nl_diagnostics import NlDiagnosticClient
 from .nl_prompt_presets import NlPromptPresetStore
 from .native_path_picker import NativePathPicker
 from .pipeline import PipelineService
-from .repair import RepairPreparationService
+from .pipeline_dispatch import PipelineError
+from .repair import RepairPreparationResult, RepairPreparationService
 from .resource_catalog import ResourceCatalog
 from .device_recommendation import DeviceRecommendationService
 
@@ -33,6 +38,46 @@ class ControlPlaneContext:
     shutdown_token: str | None
     shutdown_callback: Callable[[], None] | None
     native_path_picker: NativePathPicker
+
+    def start_repair(
+        self,
+        job_id: str,
+        prepare: Callable[[Report], RepairPreparationResult],
+    ) -> RepairPreparationResult:
+        """Hand off the parent lock once, including failed preparation and startup."""
+        pipeline = self.pipeline_service
+        operations = getattr(pipeline, "job_operations", None) or JobOperations()
+        progress = getattr(pipeline, "file_progress", None) or FileProgress()
+        try:
+            with operations.claim(job_id), progress.track(job_id) as update:
+                def report(phase: str, checked: int, total: int | None) -> None:
+                    update(phase, checked, total)
+                    if operations.closing.is_set():
+                        raise JobOperationBusy("repair preparation stopped because the application is closing")
+
+                report("repair_check", 0, None)
+                owner = self.release_lock_for_repair(job_id)
+                result = None
+                try:
+                    result = prepare(report)
+                    report("repair_start", 0, None)
+                    pipeline.start(result.repairJobId)
+                    return result
+                except Exception as exc:
+                    if result is not None:
+                        # A racing start may have taken ownership. Never undo it.
+                        with operations.claim(result.repairJobId, cleanup_for=job_id):
+                            if pipeline.is_running(result.repairJobId):
+                                raise JobOperationBusy("repair pipeline is already running")
+                            self.repair_service.rollback_unstarted(result)
+                    self.restore_lock_after_repair_failure(job_id, owner)
+                    if isinstance(exc, PipelineError) and operations.closing.is_set():
+                        raise JobOperationBusy("repair startup stopped because the application is closing") from exc
+                    raise
+        except (JobOperationBusy, DatasetLockError, OverlayError) as exc:
+            raise conflict(exc) from exc
+        except OSError as exc:
+            raise bad_request(ValueError("repair workspace could not be accessed")) from exc
 
     def release_lock_for_repair(self, job_id: str) -> str | None:
         if self.repair_service.release_lock_for_repair(job_id):

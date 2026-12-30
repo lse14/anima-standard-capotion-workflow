@@ -107,6 +107,41 @@ def increment_module_counts(
         raise KeyError(f"module summary does not exist: {job_id}/{module_id}")
 
 
+def skip_export_issue(
+    connection: sqlite3.Connection, job_id: str, module_id: str, sample_id: int,
+    lease_id: str, issue: SampleIssue,
+) -> None:
+    if (
+        module_id != "export"
+        or issue.jobId != job_id
+        or issue.sampleId != sample_id
+        or issue.moduleId != module_id
+    ):
+        raise ValueError("issue identity does not match the skipped Export lease")
+    previous = connection.execute(
+        """SELECT resolved_at FROM issues
+           WHERE job_id=? AND sample_id=? AND module_id=? AND code=?""",
+        (job_id, sample_id, module_id, issue.code),
+    ).fetchone()
+    result = connection.execute(
+        """UPDATE sample_state SET status='skipped',lease_id=NULL,worker_instance_id=NULL,
+           lease_expires_at=NULL,prepared_artifact_relative_path=NULL,
+           prepared_artifact_sha256=NULL,updated_at=?
+           WHERE job_id=? AND sample_id=? AND current_module_id='export'
+             AND status='leased' AND lease_id=?""",
+        (utc_now(), job_id, sample_id, lease_id),
+    )
+    if result.rowcount != 1:
+        raise ValueError("Export skip does not belong to an active lease")
+    upsert_issue(connection, issue)
+    issue_delta = int(previous is None or previous["resolved_at"] is not None)
+    # `failed` reports invalid Export inputs; the sample state is
+    # `skipped` so commit does not expect an artifact for it.
+    increment_module_counts(
+        connection, job_id, module_id, failed=1, issues=issue_delta,
+    )
+
+
 def upsert_issue(connection: sqlite3.Connection, issue: SampleIssue) -> None:
     connection.execute(
         """INSERT INTO issues(issue_id,job_id,sample_id,relative_image_path,module_id,code,severity,blocking,retriable,

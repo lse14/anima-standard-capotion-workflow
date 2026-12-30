@@ -61,6 +61,19 @@ class TokenBudgetOverlayContractTests(unittest.TestCase):
         view = WorkingAnnotationView(BaselineView(dataset), layout)
         return database, preparation, job_id, layout, view, lease
 
+    def test_open_for_job_reconstructs_the_view_from_the_database(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database, preparation, job_id, layout, view, _ = self._prepared(Path(temporary))
+            try:
+                writer = TokenBudgetOverlayWriter.open_for_job(database, job_id)
+                self.assertEqual(layout, writer.layout)
+                self.assertEqual(view.read("image", ".json"), writer.view.read("image", ".json"))
+                layout.write_annotation("image", ".json", b"{}")
+                self.assertEqual(b"{}", writer.view.read("image", ".json"))
+            finally:
+                database.close()
+                preparation.close()
+
     def test_prepared_record_precedes_annotation_commit_and_recovers_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database, preparation, job_id, layout, view, lease = self._prepared(Path(temporary))
@@ -143,6 +156,9 @@ class TokenBudgetOverlayContractTests(unittest.TestCase):
                         writer.prepare_and_commit(sample_id=lease.sampleId, lease_id=str(lease.leaseId), annotation_key=str(row["annotation_key"]), outcome=outcome, caption_format=config["captionFormat"], max_tokens=int(config["tokenBudget"]["maxTokens"]))
                 self.assertEqual("prepared", database.get_sample_state(job_id, lease.sampleId)["status"])
                 self.assertFalse(layout.annotation_path(str(row["annotation_key"]), ".json").exists())
+                # Crash after staging the lease but before publishing the sample record.
+                published = layout.resource_path(f"token-budget\\records\\{lease.sampleId}.json")
+                published.unlink(missing_ok=True)
                 database.mark_interrupted(job_id)
                 report = BoundedScheduler(database).recover(
                     job_id, confirmed=True, expected_config_hash=str(database.get_job(job_id)["config_hash"]),
@@ -152,6 +168,7 @@ class TokenBudgetOverlayContractTests(unittest.TestCase):
                 self.assertEqual((1, 0), (report.committedPrepared, report.repeatedPrepared))
                 self.assertEqual("completed", database.get_sample_state(job_id, lease.sampleId)["status"])
                 self.assertEqual(serialize_annotation_json(annotation), layout.annotation_path(str(row["annotation_key"]), ".json").read_bytes())
+                self.assertEqual(str(lease.leaseId), json.loads(published.read_bytes())["leaseId"])
             finally:
                 database.close()
                 preparation.close()

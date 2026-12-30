@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +22,7 @@ from anima_core.ocr_overlay import OcrWorkingSidecarView  # noqa: E402
 from anima_core.ocr_runtime_binding import GIB, normalize_ocr_execution, recommend_tuning, write_execution_request  # noqa: E402
 from anima_core.ocr_sidecar import OcrSidecarError, is_reusable, parse_ocr_sidecar, serialize_ocr_sidecar  # noqa: E402
 from anima_core.overlay import OverlayLayout  # noqa: E402
-from anima_core.path_safety import windows_key  # noqa: E402
+from anima_core.path_safety import file_fingerprint, windows_key  # noqa: E402
 from anima_core.pipeline_dispatch import PipelineDispatchMixin  # noqa: E402
 from anima_core.profiles import module_availability  # noqa: E402
 from anima_core.scheduler import BoundedScheduler  # noqa: E402
@@ -310,6 +311,7 @@ class OcrFixture:
         resource_fingerprint: str = OCR_RESOURCE_FINGERPRINT,
         schema_version: int = 10,
         ocr_device: str = "auto",
+        image_content: bytes | None = None,
     ) -> None:
         self.root = root
         self.dataset = root / "dataset"
@@ -320,7 +322,7 @@ class OcrFixture:
             relative = f"cats\\image-{sample_id}.jpg"
             source = self.dataset / "cats" / f"image-{sample_id}.jpg"
             source.parent.mkdir(parents=True, exist_ok=True)
-            image_bytes = f"image-{sample_id}-bytes".encode("ascii")
+            image_bytes = image_content if image_content is not None else f"image-{sample_id}-bytes".encode("ascii")
             source.write_bytes(image_bytes)
             (source.with_suffix(".json")).write_text('{"nl":"baseline"}', encoding="utf-8")
             self.image_bytes[sample_id] = image_bytes
@@ -399,9 +401,9 @@ class OcrFixture:
                     "image_frame_count": 1,
                     "original_txt_state": "missing_or_blank",
                     "original_json_state": "nonblank",
-                    "image_file_id": f"volume:{sample_id}",
+                    "image_file_id": file_fingerprint(self.source_path(sample_id))["file_id"],
                     "image_size": len(self.image_bytes[sample_id]),
-                    "image_mtime_ns": sample_id,
+                    "image_mtime_ns": self.source_path(sample_id).stat().st_mtime_ns,
                     "original_txt_sha256": None,
                     "original_json_sha256": hashlib.sha256(
                         (self.dataset / "cats" / f"image-{sample_id}.json").read_bytes()
@@ -496,6 +498,389 @@ class OcrRunnerTests(unittest.TestCase):
                 self.assertEqual([3], transport.batch_sizes)
                 self.assertEqual(1, transport.process_calls)
                 self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+            finally:
+                fixture.close()
+
+    @contextmanager
+    def _long_job(self, *, size=12, batch=3, limit=4, action=None, device="cuda", on_process=None):
+        from anima_core.pipeline_dispatch import _OcrRuntimeSelection
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = OcrFixture(Path(temporary), sample_count=size, ocr_device=device)
+            try:
+                db = fixture.database
+                job_id = "job-ocr-runner"
+                fixture.config.moduleBatchSize["ocr"] = batch
+                config = fixture.config.to_dict()
+                db.connection.execute(
+                    "UPDATE jobs SET config_json=?, config_hash=? WHERE job_id=?",
+                    (json.dumps(config), sha256_json(config), job_id),
+                )
+                sessions = []
+                lifecycle = []
+                runtime = "ocr-paddle-gpu" if device == "cuda" else "ocr-paddle"
+                selection = _OcrRuntimeSelection(runtime, "a" * 64, 24 * GIB if device == "cuda" else None, None)
+                service = PipelineDispatchMixin()
+                service._selected_resource = lambda *_: (OCR_RESOURCE_MANIFEST, OCR_RESOURCE_FINGERPRINT)
+                service._select_ocr_runtime = lambda *_: selection
+
+                @contextmanager
+                def open_worker(requested_runtime):
+                    self.assertEqual(runtime, requested_runtime)
+                    self.assertEqual(0, db.count_in_flight(job_id))
+                    self.assertEqual(["opened", "closed"] * len(sessions), lifecycle)
+                    worker = FakeOcrTransport()
+                    exchange = worker.exchange
+                    worker.owners = set()
+                    sessions.append(worker)
+                    lifecycle.append("opened")
+
+                    def observe(request):
+                        if request.method == "hello":
+                            self.assertEqual(0, db.count_in_flight(job_id))
+                        else:
+                            worker.owners.update(row[0] for row in db.connection.execute(
+                                "SELECT DISTINCT worker_instance_id FROM sample_state WHERE status='leased'",
+                            ))
+                        reply = exchange(request)
+                        if on_process and request.method == "process_batch":
+                            reply = on_process(fixture, request, reply)
+                        if action and len(sessions) == 2 and request.method == "hello":
+                            action(fixture, reply)
+                        return reply
+
+                    worker.exchange = observe
+                    try:
+                        yield worker
+                    finally:
+                        lifecycle.append("closed")
+
+                service._spawn_ocr_transport = open_worker
+                def run():
+                    return service._run_active_module(db, fixture.scheduler, job_id, "ocr", config)
+
+                with patch.object(self._api(), "OCR_PROCESS_IMAGE_LIMIT", limit, create=True):
+                    yield fixture, run, sessions, lifecycle
+            finally:
+                fixture.close()
+
+    def test_long_ocr_releases_old_process_between_full_batches_without_an_extra_last_start(self):
+        for device in ("cpu", "cuda"):
+            with self.subTest(device=device), self._long_job(device=device) as (fixture, run, sessions, lifecycle):
+                self.assertEqual("completed", run())
+                self.assertEqual(["opened", "closed"] * 2, lifecycle)
+                self.assertEqual([[3, 3], [3, 3]], [worker.batch_sizes for worker in sessions])
+                self.assertEqual([1, 1], [worker.hello_calls for worker in sessions])
+                self.assertEqual(sessions[0].hello_payloads, sessions[1].hello_payloads)
+                self.assertTrue(sessions[0].owners.isdisjoint(sessions[1].owners))
+                self.assertEqual([1, 1], [len(worker.owners) for worker in sessions])
+                self.assertEqual(list(fixture.relative_paths.values()), [p for w in sessions for p in w.process_paths])
+                self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+                self.assertEqual(12, fixture.database.module_summary("job-ocr-runner", "ocr")["completed"])
+
+    def test_long_ocr_checks_cooling_before_rotating_the_model(self):
+        def heat(fixture, request, reply):
+            def stop():
+                self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+                fixture.database.pause_active_module("job-ocr-runner", "ocr", active_status="running")
+                return "paused"
+            fixture.scheduler.claim_gate = stop
+            return reply
+
+        with self._long_job(limit=3, on_process=heat) as (fixture, run, sessions, lifecycle):
+            self.assertEqual("paused", run())
+            self.assertEqual(["opened", "closed"], lifecycle)
+            self.assertEqual([3], sessions[0].batch_sizes)
+
+    def test_long_ocr_does_not_count_reusable_sidecars_as_inference(self):
+        with self._long_job(device="cpu", size=6, limit=3) as (fixture, run, sessions, lifecycle):
+            for index in (1, 2, 3):
+                relative = fixture.relative_paths[index]
+                target = fixture.dataset / "ocr_annotations" / relative
+                target = target.with_name(target.name + ".ocr.json")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(_success_sidecar(relative, fixture.image_bytes[index]))
+            self.assertEqual("completed", run())
+            self.assertEqual(["opened", "closed"], lifecycle)
+            self.assertEqual([[3]], [worker.batch_sizes for worker in sessions])
+
+    def test_long_ocr_respects_pause_during_a_fresh_hello_before_leasing_again(self):
+        def pause(fixture, _reply):
+            fixture.database.set_job_status("job-ocr-runner", "paused", current_module_id="ocr")
+
+        with self._long_job(action=pause) as (fixture, run, sessions, lifecycle):
+            self.assertEqual("paused", run())
+            self.assertEqual(["opened", "closed"] * 2, lifecycle)
+            self.assertEqual([[3, 3], []], [worker.batch_sizes for worker in sessions])
+            self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+            self.assertEqual(6, fixture.database.count_module_unsettled("job-ocr-runner", "ocr"))
+
+    def test_long_ocr_rejects_changed_device_and_missing_or_modified_binding_on_restart(self):
+        def mismatch(_fixture, reply):
+            reply.payload["gpuName"] = "A different GPU"
+
+        def missing(fixture, _reply):
+            fixture.layout.resource_path("ocr-runtime-binding-v1.json").unlink()
+
+        def modified(fixture, _reply):
+            target = fixture.layout.resource_path("ocr-runtime-binding-v1.json")
+            value = json.loads(target.read_bytes())
+            value["effective"]["textBatchSize"] = 1
+            target.write_text(json.dumps(value), encoding="utf-8")
+
+        for change in (mismatch, missing, modified):
+            with self.subTest(change=change.__name__), self._long_job(action=change) as (fixture, run, sessions, lifecycle):
+                with self.assertRaises(self._api().OcrRunnerFatalError):
+                    run()
+                self.assertEqual(["opened", "closed"] * 2, lifecycle)
+                self.assertEqual([[3, 3], []], [worker.batch_sizes for worker in sessions])
+                self.assertEqual(6, fixture.database.module_summary("job-ocr-runner", "ocr")["completed"])
+                self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+                self.assertEqual(6, fixture.database.count_module_unsettled("job-ocr-runner", "ocr"))
+                if change is missing:
+                    self.assertFalse(fixture.layout.resource_path("ocr-runtime-binding-v1.json").exists())
+
+    def _assert_failed_source(self, fixture, code, failed=2):
+        db, job = fixture.database, "job-ocr-runner"
+        summary = db.module_summary(job, "ocr")
+        self.assertEqual((2, 1, 1), (summary["completed"], summary["failed"], summary["issue_count"]))
+        self.assertEqual(0, db.count_in_flight(job))
+        self.assertEqual(0, db.count_module_unsettled(job, "ocr"))
+        issue, = db.page_issues(job, limit=3)
+        self.assertEqual((failed, code, 1), (issue["sample_id"], issue["code"], issue["blocking"]))
+        self.assertNotIn(str(fixture.dataset), issue["message"])
+        for index, relative in fixture.relative_paths.items():
+            path = fixture.layout.ocr_sidecar_path(relative)
+            if index == failed:
+                self.assertFalse(path.exists())
+                self.assertEqual("failed", db.get_sample_state(job, index)["status"])
+            else:
+                sidecar = parse_ocr_sidecar(path.read_bytes(), expected_relative_image_path=relative)
+                self.assertEqual(hashlib.sha256(fixture.image_bytes[index]).hexdigest(), sidecar.image.sha256)
+
+    @staticmethod
+    def _replace_image(fixture, index=2):
+        original = fixture.source_path(index)
+        incoming = original.with_suffix(".tmp")
+        incoming.write_bytes(b"x" * original.stat().st_size)
+        incoming.replace(original)
+
+    def test_ocr_unreadable_or_changed_image_does_not_block_the_rest_of_the_batch(self):
+        for failure in ("missing", "locked", "replaced", "during_hash"):
+            with self.subTest(failure=failure), self._long_job(size=3) as (fixture, run, sessions, _):
+                original = self._api().stream_sha256
+                if failure == "missing":
+                    fixture.source_path(2).unlink()
+                if failure == "replaced":
+                    self._replace_image(fixture)
+
+                def hashing(path):
+                    if path == fixture.source_path(2) and failure == "locked":
+                        raise PermissionError("test-only lock")
+                    result = original(path)
+                    if path == fixture.source_path(2) and failure == "during_hash":
+                        self._replace_image(fixture)
+                    return result
+
+                with patch.object(self._api(), "stream_sha256", side_effect=hashing):
+                    self.assertEqual("completed_with_issues", run())
+                self.assertEqual([fixture.relative_paths[i] for i in (1, 3)], sessions[0].process_paths)
+                code = "ocr_image_missing" if failure in ("locked", "missing") else "ocr_source_fingerprint_mismatch"
+                self._assert_failed_source(fixture, code)
+
+    def test_ocr_discards_changed_source_after_inference_and_reuse(self):
+        for reuse in (False, True):
+            def change_before_reply(fixture, request, reply):
+                if not reuse:
+                    self._replace_image(fixture)
+                return reply
+
+            with self.subTest(reuse=reuse), self._long_job(
+                size=3, device="cpu", on_process=change_before_reply,
+            ) as (fixture, run, sessions, _):
+                read = OcrWorkingSidecarView.read_bytes
+
+                def change_during_read(view, relative):
+                    data = read(view, relative)
+                    if reuse and relative == fixture.relative_paths[2]:
+                        self._replace_image(fixture)
+                    return data
+
+                if reuse:
+                    relative = fixture.relative_paths[2]
+                    target = fixture.dataset / "ocr_annotations" / relative
+                    target = target.with_name(target.name + ".ocr.json")
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(_success_sidecar(relative, fixture.image_bytes[2]))
+                with patch.object(OcrWorkingSidecarView, "read_bytes", change_during_read):
+                    self.assertEqual("completed_with_issues", run())
+                self.assertEqual([2 if reuse else 3], sessions[0].batch_sizes)
+                self._assert_failed_source(fixture, "ocr_source_fingerprint_mismatch")
+
+    def test_ocr_worker_fingerprint_rejection_retries_only_unsettled_intact_sources(self):
+        def reject_changed(fixture, request, reply):
+            if len(request.payload["items"]) == 3:
+                self._replace_image(fixture)
+                return FakeOcrTransport._response(request, "error", {"code": "ocr_source_fingerprint_mismatch"})
+            return reply
+
+        with self._long_job(size=3, on_process=reject_changed) as (fixture, run, sessions, lifecycle):
+            self.assertEqual("completed_with_issues", run())
+            self.assertEqual(["opened", "closed"] * 2, lifecycle)
+            self.assertEqual([[3], [2]], [worker.batch_sizes for worker in sessions])
+            self.assertEqual([fixture.relative_paths[i] for i in (1, 3)], sessions[1].process_paths)
+            self.assertEqual(sessions[0].hello_payloads, sessions[1].hello_payloads)
+            self._assert_failed_source(fixture, "ocr_source_fingerprint_mismatch")
+
+    def test_ocr_unexplained_fingerprint_rejection_stops_instead_of_looping(self):
+        def unexpected(fixture, request, reply):
+            return FakeOcrTransport._response(request, "error", {"code": "ocr_source_fingerprint_mismatch"})
+
+        with self._long_job(size=3, on_process=unexpected) as (fixture, run, sessions, lifecycle):
+            with self.assertRaises(self._api().OcrRunnerFatalError):
+                run()
+            self.assertEqual(["opened", "closed"], lifecycle)
+            self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+            self.assertEqual(3, fixture.database.count_module_unsettled("job-ocr-runner", "ocr"))
+
+    def test_ocr_restart_checks_prepared_content_and_source_before_publication(self):
+        for problem in ("invalid_json", "wrong_image", "wrong_model", "changed_source", "wrong_threshold"):
+            with self.subTest(problem=problem), self._long_job(size=1, device="cpu") as (fixture, run, sessions, _):
+                lease, = fixture.scheduler.claim_batch(
+                    "job-ocr-runner", "ocr", "before-restart", fixture.database.get_job("job-ocr-runner")["config_hash"],
+                )
+                relative = fixture.relative_paths[1]
+                data = fixture.image_bytes[1]
+                payload = _success_sidecar(
+                    relative, b"x" * len(data) if problem == "wrong_image" else data,
+                    resource_fingerprint="c" * 64 if problem == "wrong_model" else OCR_RESOURCE_FINGERPRINT,
+                    threshold=0.25 if problem == "wrong_threshold" else 0.5,
+                )
+                if problem == "invalid_json":
+                    payload = b"{}"
+                staged, digest = fixture.layout.write_ocr_prepared(lease.leaseId, payload)
+                fixture.scheduler.stage_prepared(
+                    lease, relative_path=str(staged.relative_to(fixture.layout.root)), sha256=digest,
+                )
+                if problem == "changed_source":
+                    self._replace_image(fixture, 1)
+                with self.assertRaises(self._api().OcrRunnerFatalError):
+                    fixture.runner(self._api(), FakeOcrTransport()).run()
+                self.assertFalse(fixture.layout.ocr_sidecar_path(relative).exists())
+                self.assertEqual(payload, staged.read_bytes())
+                self.assertEqual("prepared", fixture.database.get_sample_state("job-ocr-runner", 1)["status"])
+                self.assertEqual(0, fixture.database.module_summary("job-ocr-runner", "ocr")["completed"])
+
+    def test_ocr_start_without_prepared_sidecars_never_pages_every_sample(self):
+        with self._long_job(size=3) as (fixture, run, sessions, _):
+            with patch.object(fixture.database, "recovery_state_page", side_effect=AssertionError("full sample scan")):
+                self.assertEqual("completed", run())
+            self.assertEqual([3], sessions[0].batch_sizes)
+
+    def test_ocr_resume_compares_runtime_binding_with_recorded_evidence_before_leasing(self):
+        for case in ("missing", "retuned", "device", "unchanged"):
+            def pause_once(fixture, request, reply):
+                if request.payload["items"][0]["sampleId"] == 1:
+                    fixture.database.set_job_status("job-ocr-runner", "paused", current_module_id="ocr")
+                return reply
+
+            with self.subTest(case=case), self._long_job(
+                size=6, limit=64, on_process=pause_once,
+            ) as (fixture, run, sessions, _):
+                job = "job-ocr-runner"
+                db = fixture.database
+                self.assertEqual("paused", run())
+                self.assertEqual(3, db.count_module_unsettled(job, "ocr"))
+                evidence = db.get_runtime_evidence(job)
+                binding_path = fixture.layout.resource_path("ocr-runtime-binding-v1.json")
+                if case == "missing":
+                    binding_path.unlink()
+                elif case != "unchanged":
+                    value = json.loads(binding_path.read_bytes())
+                    if case == "device":
+                        value["requested"]["device"] = "auto"
+                    else:
+                        value["recommended"]["textBatchSize"] = value["effective"]["textBatchSize"] = 2
+                    binding_path.write_text(json.dumps(value), encoding="utf-8")
+                db.set_job_status(job, "running", current_module_id="ocr")
+                if case == "unchanged":
+                    self.assertEqual("completed", run())
+                    self.assertEqual([[3], [3]], [worker.batch_sizes for worker in sessions])
+                else:
+                    with self.assertRaises(self._api().OcrRunnerFatalError):
+                        run()
+                    self.assertEqual(3, db.count_module_unsettled(job, "ocr"))
+                    self.assertEqual(0, sessions[-1].hello_calls)
+                    self.assertEqual(case != "missing", binding_path.exists())
+                self.assertEqual(evidence, db.get_runtime_evidence(job))
+                self.assertEqual(0, db.count_in_flight(job))
+
+    def test_ocr_resume_blocks_prepared_results_from_another_detection_size(self):
+        def pause_after_batch(fixture, request, reply):
+            fixture.database.set_job_status("job-ocr-runner", "paused", current_module_id="ocr")
+            return reply
+
+        with self._long_job(size=4, on_process=pause_after_batch) as (fixture, run, sessions, _):
+            job = "job-ocr-runner"
+            db = fixture.database
+            self.assertEqual("paused", run())
+            self.assertEqual(2560, db.get_runtime_evidence(job)["ocr"]["effective"]["textDetLimitSideLen"])
+            db.set_job_status(job, "running", current_module_id="ocr")
+            lease, = fixture.scheduler.claim_batch(job, "ocr", "old-worker", db.get_job(job)["config_hash"])
+            payload = _success_sidecar(fixture.relative_paths[4], fixture.image_bytes[4], inference=INFERENCE)
+            prepared, digest = fixture.layout.write_ocr_prepared(lease.leaseId, payload)
+            fixture.scheduler.stage_prepared(lease, relative_path=str(prepared.relative_to(fixture.layout.root)), sha256=digest)
+            runner = fixture.runner(self._api(), FakeOcrTransport())
+            runner.runtime_id = "ocr-paddle-gpu"
+            with self.assertRaises(self._api().OcrRunnerFatalError):
+                runner.run()
+            self.assertEqual("prepared", db.get_sample_state(job, 4)["status"])
+            self.assertEqual(payload, prepared.read_bytes())
+            self.assertFalse(fixture.layout.ocr_sidecar_path(fixture.relative_paths[4]).exists())
+
+    def test_long_ocr_paths_are_split_before_the_frame_limit(self):
+        from dataclasses import replace
+        module = self._api()
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = OcrFixture(Path(temporary), sample_count=72, schema_version=10, force_reprocess=True)
+            try:
+                fixture.config.moduleBatchSize["ocr"] = 72
+                fixture.database.connection.execute(
+                    "UPDATE jobs SET config_json=?, config_hash=? WHERE job_id=?",
+                    (json.dumps(fixture.config.to_dict()), fixture.config.config_hash, "job-ocr-runner"),
+                )
+                write_execution_request(fixture.layout.resource_path("ocr-execution-request-v1.json"),
+                                        normalize_ocr_execution(None))
+                transport = FakeOcrTransport()
+                runner = fixture.runner(module, transport)
+                original = runner._work_item
+                def long_item(*args, **kwargs):
+                    item = original(*args, **kwargs)
+                    return replace(item, imagePath="C:\\" + ("a" * 150 + "\\") * 99 + item.relativeImagePath)
+                runner._work_item = long_item
+                self.assertEqual("completed", runner.run().status)
+                self.assertEqual(72, sum(transport.batch_sizes))
+                self.assertGreater(len(transport.batch_sizes), 1)
+                self.assertEqual(0, fixture.database.count_in_flight("job-ocr-runner"))
+            finally:
+                fixture.close()
+
+    def test_bounded_local_sidecar_and_aggregate_progress(self):
+        module = self._api()
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = OcrFixture(Path(temporary), sample_count=3, schema_version=10)
+            try:
+                runner = fixture.runner(module, FakeOcrTransport())
+                fixture.layout.ocr_sidecar_path("sample.png").write_bytes(b"x" * 2_000_000)
+                with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                    self.assertIsNone(runner._maybe_reuse("sample.png", image_size=1, image_sha256="a" * 64, threshold=0.5))
+                with patch("time.monotonic", return_value=1.0):
+                    for _ in range(100):
+                        runner._publish("running")
+                    runner._publish("failed", message="terminal")
+                self.assertEqual(["running", "failed"], [
+                    event["status"] for event in fixture.database.event_page("job-ocr-runner", 0)
+                ])
             finally:
                 fixture.close()
 
@@ -769,6 +1154,7 @@ class OcrRunnerTests(unittest.TestCase):
                 fixture = OcrFixture(
                     Path(temporary),
                     force_reprocess=case == "force",
+                    image_content=b"changed-image-bytes" if case == "image" else None,
                     resource_fingerprint="c" * 64 if case == "resource" else OCR_RESOURCE_FINGERPRINT,
                 )
                 try:
@@ -782,12 +1168,10 @@ class OcrRunnerTests(unittest.TestCase):
                             relative,
                             _success_sidecar(
                                 relative,
-                                fixture.image_bytes[1],
+                                b"image-1-bytes" if case == "image" else fixture.image_bytes[1],
                                 resource_fingerprint=OCR_RESOURCE_FINGERPRINT,
                             ),
                         )
-                    if case == "image":
-                        fixture.source_path(1).write_bytes(b"changed-image-bytes")
                     transport = FakeOcrTransport()
 
                     self.assertEqual("completed", fixture.runner(module, transport).run().status)

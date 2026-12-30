@@ -31,6 +31,14 @@ def _normalise(value: object, policy: CaptionDisplayPolicy = POLICY):
 
 
 class ExportNormalizerTests(unittest.TestCase):
+    def test_invalid_unicode_or_excessive_depth_is_a_validation_error(self):
+        for payload in (br'{"tags":["\udfff"]}', br'{"nl":"\ud800"}',
+                        b'{"tags":' + b"[" * 2000 + b"]" * 2000 + b"}"):
+            with self.subTest(length=len(payload)):
+                result = normalize_json_bytes(payload, POLICY)
+                self.assertFalse(result.valid)
+                self.assertIsNone(result.json_bytes)
+
     def test_canonical_payload_preserves_every_business_value(self) -> None:
         payload = _payload(
             quality=["high_quality"], count="duo", character="amy_rose, blaze", series="sonic",

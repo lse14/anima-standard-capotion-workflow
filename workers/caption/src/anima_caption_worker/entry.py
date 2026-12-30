@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import sys
+from contextlib import closing
 from pathlib import Path
+from collections.abc import Iterator
 from typing import BinaryIO
 
 from .image import CaptionSourceFingerprintError
@@ -44,28 +47,28 @@ def _oversize_issue(outcome: object) -> dict[str, object] | None:
     }
 
 
-def _fit_caption_result_payload(message: dict[str, object], payload: dict[str, object]) -> tuple[dict[str, object], bytes]:
+def _fit_caption_result_payload(message: dict[str, object], payload: dict[str, object]) -> bytes:
     outcomes = payload.get("outcomes")
-    if not isinstance(outcomes, list):
-        return payload, _encoded(message)
-    fitted = dict(payload)
-    fitted_outcomes = list(outcomes)
-    fitted["outcomes"] = fitted_outcomes
-    message["payload"] = fitted
-    encoded = _encoded(message)
-    if len(encoded) <= MAX_FRAME_BYTES:
-        return fitted, encoded
+    if not isinstance(outcomes, (list, Iterator)):
+        return _encoded(message)
+    kept: list[object] = []
+    message["payload"] = dict(payload, outcomes=kept)
+    size = len(_encoded(message))
     candidates: list[tuple[int, int, dict[str, object]]] = []
-    for index, outcome in enumerate(fitted_outcomes):
+    # Discard the largest result first, breaking ties in request order. Adding
+    # a later outcome can never bring an overflowing prefix back under budget.
+    for index, outcome in enumerate(outcomes):
+        item_size = len(_encoded(outcome))
+        size += item_size + int(index > 0)
+        kept.append(outcome)
         issue = _oversize_issue(outcome)
         if issue is not None:
-            candidates.append((len(_encoded(outcome)), index, issue))
-    for _, index, issue in sorted(candidates, key=lambda value: (-value[0], value[1])):
-        fitted_outcomes[index] = issue
-        encoded = _encoded(message)
-        if len(encoded) <= MAX_FRAME_BYTES:
-            return fitted, encoded
-    return fitted, encoded
+            heapq.heappush(candidates, (-item_size, index, issue))
+        while size > MAX_FRAME_BYTES and candidates:
+            negative_size, position, replacement = heapq.heappop(candidates)
+            kept[position] = replacement
+            size += negative_size + len(_encoded(replacement))
+    return _encoded(message) if size <= MAX_FRAME_BYTES else b""
 
 
 def _reply(
@@ -89,14 +92,14 @@ def _reply(
         message["jobId"] = request["jobId"]
     if isinstance(request.get("configHash"), str):
         message["configHash"] = request["configHash"]
-    encoded = _encoded(message)
-    if len(encoded) > MAX_FRAME_BYTES:
-        if method == "result" and payload.get("payloadType") == "caption_process_result":
-            _, encoded = _fit_caption_result_payload(message, payload)
-        if len(encoded) > MAX_FRAME_BYTES:
-            message["method"] = "error"
-            message["payload"] = {"code": "caption_protocol_violation"}
-            encoded = _encoded(message)
+    if method == "result" and payload.get("payloadType") == "caption_process_result":
+        encoded = _fit_caption_result_payload(message, payload)
+    else:
+        encoded = _encoded(message)
+    if not encoded or len(encoded) > MAX_FRAME_BYTES:
+        message["method"] = "error"
+        message["payload"] = {"code": "caption_protocol_violation"}
+        encoded = _encoded(message)
     stream = output or sys.stdout.buffer
     stream.write(encoded + b"\n")
     stream.flush()
@@ -174,7 +177,10 @@ def main() -> int:
                 payload = validate_process_payload(request.get("payload"))
                 if worker.hello is None or request.get("jobId") != worker.hello["jobId"] or request.get("configHash") != worker.hello["configHash"]:
                     raise CaptionPayloadError("process envelope does not match initialized job")
-                outcomes = worker.process_batch(payload["items"])
+                with closing(worker.iter_batch(payload["items"])) as outcomes:
+                    _reply(request, "result", {
+                        "schemaVersion": 1, "payloadType": "caption_process_result", "outcomes": outcomes,
+                    })
             except CaptionSourceFingerprintError as exc:
                 _reply(request, "error", {"code": "caption_source_fingerprint_mismatch"})
                 print(f"caption source fingerprint error: {exc}", file=sys.stderr)
@@ -183,11 +189,6 @@ def main() -> int:
                 _reply(request, "error", {"code": "caption_protocol_violation"})
                 print(f"caption process protocol error: {exc}", file=sys.stderr)
                 return 2
-            _reply(
-                request,
-                "result",
-                {"schemaVersion": 1, "payloadType": "caption_process_result", "outcomes": outcomes},
-            )
             continue
         _reply(request, "error", {"code": "unsupported_method"})
     return 0

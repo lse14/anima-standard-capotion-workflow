@@ -133,6 +133,18 @@ def _oversize_sidecar() -> dict[str, object]:
 
 
 class OcrSidecarTests(unittest.TestCase):
+    def test_bad_local_sidecar_types_and_excessive_nesting_are_validation_errors(self):
+        document = _sidecar()
+        document["status"] = []
+        position = _sidecar()
+        position["items"][0]["position"] = {}
+        huge = _sidecar()
+        huge["settings"]["llmMinConfidence"] = 10 ** 400
+        for raw in (json.dumps(document).encode(), json.dumps(position).encode(), json.dumps(huge).encode(),
+                    b"[" * 2000 + b"]" * 2000):
+            with self.subTest(length=len(raw)), self.assertRaises(OcrSidecarError):
+                parse_ocr_sidecar(raw)
+
     def test_success_roundtrip_preserves_duplicate_text_order_and_compact_context(self) -> None:
         value = _sidecar()
         value["items"][1]["confidence"] = 0.98  # type: ignore[index]

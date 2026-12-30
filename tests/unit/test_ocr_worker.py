@@ -201,7 +201,8 @@ class _FakeEngine:
         self.images: list[object] = []
 
     def predict(self, image: object) -> list[object]:
-        self.images.append(image)
+        # Keep the observed pixels after the worker releases its own decoded buffer.
+        self.images.append(image.copy() if isinstance(image, Image.Image) else image)
         return [self.result]
 
 

@@ -82,7 +82,7 @@ export function isOcrExecutionRequest(value: unknown): value is OcrExecutionRequ
     && isOcrTuning(value.textBatchSize, "textBatchSize");
 }
 
-function isDraft(value: unknown): value is Draft {
+export function isDraft(value: unknown): value is Draft {
   if (!record(value) || value.schemaVersion !== 10) return false;
   if (!exactKeys(value, [
     "schemaVersion", "moduleBatchSize", "workMode", "overwriteMode", "sourceRoot", "annotationBackup", "recursive",
@@ -280,11 +280,13 @@ export function createAnnotationPreset(name: string, draft: Draft, ocrExecution:
 }
 
 export function applyAnnotationPreset(preset: AnnotationPreset, currentDraft: Draft): Draft {
-  if (!isAnnotationPreset(preset) || !isDraft(currentDraft)) return currentDraft;
+  // All module settings come from the validated preset. An incomplete
+  // numeric edit in the outgoing draft must not block replacing them.
+  if (!isAnnotationPreset(preset) || typeof currentDraft.sourceRoot !== "string") return currentDraft;
   return {
     ...preset.config,
     sourceRoot: currentDraft.sourceRoot,
-    ...(preset.config.workMode === "full_copy" && hasOwn(currentDraft, "outputRoot") ? { outputRoot: currentDraft.outputRoot } : {}),
+    ...(preset.config.workMode === "full_copy" && typeof currentDraft.outputRoot === "string" ? { outputRoot: currentDraft.outputRoot } : {}),
   } as Draft;
 }
 

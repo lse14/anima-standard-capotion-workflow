@@ -4,6 +4,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+import time
 import tracemalloc
 import unittest
 from itertools import islice
@@ -139,7 +140,57 @@ def _insert_batched(
 
 
 class ControlPlane100kTests(unittest.TestCase):
-    def test_v9_fake_ocr_metadata_uses_keyset_pages_and_one_resident_lease(self) -> None:
+    def test_v10_repair_pages_and_settles_100k_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = StateDatabase.open(root / "repair.db")
+            connection = database.connection
+            try:
+                config = JobConfig(workMode="in_place", overwriteMode="incremental",
+                                   sourceRoot=str(root), schemaVersion=10)
+                for job_id in ("parent", "child"):
+                    job = _job(root)
+                    job.update(job_id=job_id, config_schema_version=10, config_json=json.dumps(config.to_dict()),
+                               config_hash=config.config_hash, sample_count=SAMPLE_COUNT)
+                    database.insert_job(job)
+                    database.insert_samples(job_id, _sample_rows())
+                database.create_repair_link("child", "parent")
+                connection.execute(
+                    """INSERT INTO issues(issue_id,job_id,sample_id,relative_image_path,module_id,code,severity,
+                           blocking,retriable,repair_start_module,message,attempt,updated_at)
+                       SELECT 'issue-'||sample_id, job_id,sample_id,relative_image_path,'classify','retry',
+                           'error',1,1,'classify','old',1,? FROM samples WHERE job_id='parent'""", (NOW,),
+                )
+                started = time.perf_counter()
+                cursor, pages = 0, 0
+                tracemalloc.start()
+                while page := database.stage_repair_target_page("child", "parent", after_sample_id=cursor, limit=500):
+                    self.assertEqual(list(range(cursor + 1, cursor + 501)), page)
+                    cursor, pages = page[-1], pages + 1
+                self.assertEqual((SAMPLE_COUNT, 200), (cursor, pages))
+                self.assertEqual(SAMPLE_COUNT, database.count_repair_targets("child"))
+                staged = time.perf_counter()
+                connection.execute("UPDATE jobs SET status='succeeded' WHERE job_id='child'")
+                connection.execute("""UPDATE sample_state SET current_module_id='export', status='completed'
+                                      WHERE job_id='child'""")
+                connection.execute(
+                    """INSERT INTO export_artifacts SELECT 'child',sample_id,'json',annotation_key||'.json',?
+                       FROM samples WHERE job_id='child'""", ("a" * 64,),
+                )
+                self.assertEqual(SAMPLE_COUNT, database.update_repair_parent_baselines("child"))
+                self.assertEqual(SAMPLE_COUNT, database.resolve_repaired_parent_issues("child"))
+                self.assertEqual(0, database.count_unresolved_blocking_issues("parent"))
+                _, peak = tracemalloc.get_traced_memory()
+                self.assertLess(peak, 8 * 1024 * 1024)
+                print(f"repair samples={cursor} pages={pages} prepare_s={staged-started:.2f} "
+                      f"settle_s={time.perf_counter()-staged:.2f} python_peak={peak}")
+                self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
+                self.assertIsNone(connection.execute("PRAGMA foreign_key_check").fetchone())
+            finally:
+                tracemalloc.stop()
+                database.close()
+
+    def test_v10_fake_ocr_metadata_uses_keyset_pages_and_one_resident_lease(self) -> None:
         self.assertEqual(
             "sample.png",
             _fake_ocr_sidecar_metadata({"sample_id": 1, "relative_image_path": "sample.png"})["relativeImagePath"],
@@ -153,8 +204,9 @@ class ControlPlane100kTests(unittest.TestCase):
                     workMode="in_place",
                     overwriteMode="incremental",
                     sourceRoot=str(root),
-                    schemaVersion=9,
+                    schemaVersion=10,
                 )
+                config.moduleBatchSize["ocr"] = 1
                 config.caption["enabled"] = config.classify["enabled"] = config.replace["enabled"] = False
                 config.ocr["enabled"] = True
                 config.nl["enabled"] = config.dropout["enabled"] = False
@@ -197,7 +249,8 @@ class ControlPlane100kTests(unittest.TestCase):
 
                 scheduler = BoundedScheduler(database, lease_id_factory=lambda: "stress-ocr-lease")
                 maximum = MODULE_QUEUE_LIMITS["ocr"]
-                self.assertEqual((1, 1), (maximum.lease_batch_size, maximum.max_resident_pages))
+                self.assertEqual((1024, 1), (maximum.lease_batch_size, maximum.max_resident_pages))
+                self.assertEqual(1, frozen["moduleBatchSize"]["ocr"])
                 with self.assertRaises(SchedulerError):
                     scheduler.claim_batch("stress-job", "ocr", "stress-ocr", config.config_hash, limit=2)
                 largest_lease_batch = 0
@@ -206,6 +259,25 @@ class ControlPlane100kTests(unittest.TestCase):
                     largest_lease_batch = max(largest_lease_batch, len(leases))
                     self.assertEqual(1, len(leases))
                     scheduler.complete(leases[0])
+
+                # Exercise the expensive end of the queue, not only its first rows.
+                database.connection.execute(
+                    "UPDATE sample_state SET status='completed' WHERE job_id='stress-job' AND sample_id<?",
+                    (SAMPLE_COUNT,),
+                )
+                steps = 0
+
+                def tick():
+                    nonlocal steps
+                    steps += 100
+                    return 0
+
+                database.connection.set_progress_handler(tick, 100)
+                last = scheduler.claim_batch("stress-job", "ocr", "stress-ocr", config.config_hash)
+                database.connection.set_progress_handler(None, 0)
+                self.assertEqual([SAMPLE_COUNT], [lease.sampleId for lease in last])
+                self.assertLess(steps, 10_000)
+                scheduler.complete(last[0])
 
                 _, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
@@ -221,10 +293,31 @@ class ControlPlane100kTests(unittest.TestCase):
                 print(
                     "ocr-control-plane-100k metrics: "
                     f"peak_memory={peak} database={database_size} wal_after_truncate={wal_size} "
-                    f"success={success} no_text={no_text}"
+                    f"success={success} no_text={no_text} tail_claim_vm_steps_approx={steps}"
                 )
                 self.assertLessEqual(wal_size, WAL_SIZE_LIMIT_BYTES)
                 self.assertLess(database_size, MAX_DATABASE_BYTES)
+            finally:
+                tracemalloc.stop()
+                database.close()
+
+    def test_v9_ocr_job_cannot_claim_a_v10_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = StateDatabase.open(root / "state.db")
+            try:
+                config = JobConfig(
+                    sourceRoot=str(root), workMode="in_place", overwriteMode="incremental", schemaVersion=9,
+                )
+                job = _job(root)
+                job.update(config_schema_version=9, config_json=json.dumps(config.to_dict()),
+                           config_hash=config.config_hash, status="running", current_module_id="ocr")
+                database.insert_job(job)
+                database.insert_samples("stress-job", islice(_sample_rows(), 1))
+                database.connection.execute("UPDATE sample_state SET current_module_id='ocr'")
+                with self.assertRaisesRegex(SchedulerError, "legacy JobConfig"):
+                    BoundedScheduler(database).claim_batch("stress-job", "ocr", "worker", config.config_hash)
+                self.assertEqual(0, database.count_in_flight("stress-job"))
             finally:
                 database.close()
 

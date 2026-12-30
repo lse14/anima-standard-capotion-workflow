@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from .local_settings import publish_settings, serialized
 from .nl_profiles import (
     MOSS_CHARACTER_PROMPT_VERSION,
     MOSS_GENERAL_PROMPT_VERSION,
@@ -242,18 +243,9 @@ class NlPromptPresetStore:
         encoded = (json.dumps(target, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if len(encoded) > MAX_STORE_BYTES:
             raise PromptPresetValidationError("prompt preset store exceeds its limit")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            temporary.write_bytes(encoded)
-            os.replace(temporary, self.path)
-        except OSError:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-            raise
+        publish_settings(self.path, encoded)
 
+    @serialized
     def _load_records(self) -> tuple[dict[str, str], dict[str, tuple[str, NlPresetType, str]]]:
         overrides, custom, migrated = self._read_records()
         if migrated:
@@ -310,6 +302,7 @@ class NlPromptPresetStore:
             raise PromptPresetNotFoundError("prompt preset was not found")
         return _preset(preset_id=preset_id, name=record[0], built_in=False, preset_type=record[1], prompt_text=record[2])
 
+    @serialized
     def create(
         self,
         *,
@@ -331,6 +324,7 @@ class NlPromptPresetStore:
         self._write_records(overrides, custom)
         return _preset(preset_id=preset_id, name=valid_name, built_in=False, preset_type=valid_type, prompt_text=valid_prompt)
 
+    @serialized
     def update(
         self,
         preset_id: str,
@@ -360,6 +354,7 @@ class NlPromptPresetStore:
         self._write_records(overrides, custom)
         return self.get(preset_id)
 
+    @serialized
     def reset(self, preset_id: str) -> NlPromptPreset:
         if preset_id not in _BUILTIN_BY_ID:
             if preset_id == BUILTIN_V4_BASE_PRESET_ID:
@@ -370,6 +365,7 @@ class NlPromptPresetStore:
         self._write_records(overrides, custom)
         return self.get(preset_id)
 
+    @serialized
     def delete(self, preset_id: str) -> None:
         if preset_id in _BUILTIN_BY_ID or preset_id == BUILTIN_V4_BASE_PRESET_ID:
             raise PromptPresetConflictError("built-in prompt preset is immutable")

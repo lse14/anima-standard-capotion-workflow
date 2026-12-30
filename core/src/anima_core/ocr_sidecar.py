@@ -5,8 +5,10 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, replace
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import Literal
+
+from .annotation_json import AnnotationTooLargeError, read_annotation_bytes
 
 
 OCR_SIDECAR_SCHEMA_VERSION = 1
@@ -214,7 +216,10 @@ def _utf8_bytes(value: str, field: str, maximum: int) -> None:
 def _number(value: object, field: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise OcrSidecarError(f"{field} must be a finite number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise OcrSidecarError(f"{field} must be a finite number") from exc
     if not math.isfinite(result):
         raise OcrSidecarError(f"{field} must be a finite number")
     if minimum is not None and result < minimum:
@@ -417,7 +422,7 @@ def _item(value: object, *, index: int, image: OcrImage, threshold: float) -> Oc
         ):
             raise OcrSidecarError(f"items[{index}] normalized polygon does not match pixels")
     position = item["position"]
-    if position not in POSITIONS or position != position_from_bbox(bbox):
+    if not isinstance(position, str) or position not in POSITIONS or position != position_from_bbox(bbox):
         raise OcrSidecarError(f"items[{index}].position is invalid")
     if type(item["includedForLlm"]) is not bool or item["includedForLlm"] != (confidence >= threshold):
         raise OcrSidecarError(f"items[{index}].includedForLlm is invalid")
@@ -500,13 +505,22 @@ def _reject_json_constant(value: str) -> object:
     raise OcrSidecarError(f"non-finite JSON value: {value}")
 
 
+def read_ocr_sidecar_bytes(path: Path) -> bytes:
+    try:
+        return read_annotation_bytes(path, MAX_SIDECAR_BYTES)
+    except AnnotationTooLargeError as exc:
+        raise OcrSidecarError("OCR sidecar exceeds the byte limit") from exc
+
+
 def parse_ocr_sidecar(raw: bytes, *, expected_relative_image_path: str | None = None) -> OcrSidecar:
     if not isinstance(raw, bytes) or not raw or len(raw) > MAX_SIDECAR_BYTES:
         raise OcrSidecarError("OCR sidecar bytes are invalid")
     try:
         decoded = raw.decode("utf-8")
         value = json.loads(decoded, object_pairs_hook=_json_object_pairs, parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except OcrSidecarError:
+        raise
+    except (ValueError, RecursionError) as exc:
         raise OcrSidecarError("OCR sidecar is not strict UTF-8 JSON") from exc
     item = _object(value, "OCR sidecar")
     _keys(item, {"schemaVersion", "relativeImagePath", "image", "status", "engine", "settings", "items", "error"})
@@ -516,7 +530,7 @@ def parse_ocr_sidecar(raw: bytes, *, expected_relative_image_path: str | None = 
     if expected_relative_image_path is not None and relative_image_path != _relative_image_path(expected_relative_image_path):
         raise OcrSidecarError("OCR sidecar relativeImagePath does not match the expected image")
     status = item["status"]
-    if status not in {"success", "no_text", "failed"}:
+    if not isinstance(status, str) or status not in {"success", "no_text", "failed"}:
         raise OcrSidecarError("OCR sidecar status is invalid")
     image = _image(item["image"])
     if status != "failed" and _image_exceeds_limits(image):

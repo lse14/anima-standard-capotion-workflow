@@ -85,6 +85,31 @@ def _reply_result(sample_id: int, lease_id: str, *, tag_count: int = 1) -> dict[
 
 
 class CaptionProtocolTests(unittest.TestCase):
+    def test_reply_never_serializes_a_whole_overflowing_batch_or_drops_an_unrelated_issue(self):
+        from unittest.mock import patch
+
+        entry = importlib.import_module("anima_caption_worker.entry")
+        output = io.BytesIO()
+        request = {"messageId": "batch", "jobId": "job", "configHash": "a" * 64}
+        issue = CaptionIssueResultV1(
+            sampleId=5, leaseId="lease-5", relativeImagePath="sample-5.png",
+            code="caption_no_tags", retriable=False, message="no tags", repairStartModule=None,
+        ).to_dict()
+        results = [_reply_result(i, f"lease-{i}", tag_count=n)
+                   for i, n in enumerate((7000, 7000, 7000, 1), start=1)] + [issue]
+        encode = entry._encoded
+        def bounded(value):
+            encoded = encode(value)
+            if isinstance(value, dict) and value.get("kind") == "response":
+                self.assertLessEqual(len(encoded), entry.MAX_FRAME_BYTES)
+            return encoded
+        with patch.object(entry, "_encoded", bounded):
+            entry._reply(request, "result", {"schemaVersion": 1, "payloadType": "caption_process_result",
+                                               "outcomes": results}, output=output)
+        parsed = json.loads(output.getvalue())["payload"]["outcomes"]
+        self.assertEqual("caption_result_too_large", parsed[0].get("code"))
+        self.assertEqual(results[1:], parsed[1:])
+
     def test_caption_reply_converts_oversize_result_to_bounded_protocol_error(self) -> None:
         entry = importlib.import_module("anima_caption_worker.entry")
         request = {

@@ -89,6 +89,14 @@ def job_config_supports_caption_input_txt_mode(schema_version: object) -> bool:
     return _schema_capability(schema_version, CAPTION_INPUT_TXT_MODE_SCHEMA_VERSIONS)
 
 
+def local_nl_from_txt(schema_version: object, input_mode: object, prompt_version: object) -> bool:
+    """MOSS produces a separate caption from the image even with NL input text."""
+    return (
+        job_config_supports_caption_input_txt_mode(schema_version)
+        and input_mode == "nl" and prompt_version != NL_MOSS_PROMPT_VERSION
+    )
+
+
 def job_config_supports_nl_v4(schema_version: object) -> bool:
     return _schema_capability(schema_version, NL_V4_JOB_CONFIG_SCHEMA_VERSIONS)
 

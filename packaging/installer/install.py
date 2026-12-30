@@ -66,9 +66,9 @@ _NL_PROMPT_RESOURCE_IDS = (
 )
 
 _RUNTIME_SOURCES: dict[str, dict[str, str]] = {
-    "core": {"anima_core": "core/src/anima_core", "anima_caption_format": "shared/anima_caption_format/anima_caption_format"},
+    "core": {"anima_core": "core/src/anima_core", "anima_caption_format": "shared/anima_caption_format/anima_caption_format", "anima_dictionary": "shared/anima_dictionary/anima_dictionary"},
     "caption-e621": {"anima_caption_worker": "workers/caption/src/anima_caption_worker"},
-    "classify-e621": {"anima_classify_worker": "workers/classify/src/anima_classify_worker"},
+    "classify-e621": {"anima_classify_worker": "workers/classify/src/anima_classify_worker", "anima_dictionary": "shared/anima_dictionary/anima_dictionary"},
     "replace-e621": {"anima_replace_worker": "workers/replace/src/anima_replace_worker"},
     "nl": {"anima_nl_worker": "workers/nl/src/anima_nl_worker"},
     "policy": {"anima_policy_worker": "workers/policy/src/anima_policy_worker"},

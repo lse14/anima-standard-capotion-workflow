@@ -67,7 +67,9 @@ const lifecycleStateMatrix = [
   { status: "committing", statusLabel: "committing", enabled: [] },
   { status: "cancelling", statusLabel: "cancelling", enabled: [] },
   { status: "succeeded", statusLabel: "succeeded", enabled: [] },
-  { status: "discarded", statusLabel: "status_discarded", enabled: [] },
+  { status: "discarded", statusLabel: "discarded", enabled: [] },
+  { status: "succeeded_with_issues", statusLabel: "succeeded with issues", enabled: [] },
+  { status: "draft", statusLabel: "draft", enabled: [] },
 ] as const;
 
 test.describe("task status and issue characterization", () => {
@@ -116,6 +118,8 @@ test.describe("task status and issue characterization", () => {
     }];
     snapshot.nextIssueAfterSampleId = 1;
     snapshot.nextIssueAfterIssueId = "issue-page-one";
+    // Older snapshots expose only the cursor fields.
+    delete snapshot.hasMoreIssues;
     setJobSnapshot(api, snapshot);
     await installSnapshotFetchProbe(page, DEFAULT_JOB_ID);
     await openApp(page, { jobId: DEFAULT_JOB_ID, language: "en" });
@@ -500,10 +504,17 @@ test.describe("task status and issue characterization", () => {
     for (const entry of jobs) {
       await selectTask(page, entry.jobId);
       await expect(status).toHaveText(entry.statusLabel);
+      const monitor = page.locator(".task-monitor");
+      if (["succeeded", "succeeded_with_issues", "committing", "cancelling"].includes(entry.status)) {
+        await expect(monitor.getByRole("button", { name: /^(Pause|Resume|Terminate|Recover) task$/ })).toHaveCount(0);
+      }
+      if (["running", "exporting", "paused", "committing", "cancelling"].includes(entry.status)) {
+        await expect(monitor.locator(".danger-action")).toHaveCount(0);
+      }
       for (const buttonName of lifecycleButtonNames) {
         const button = page.getByRole("button", { name: buttonName });
-        if (entry.enabled.includes(buttonName)) await expect(button, `${entry.status} ${buttonName}`).toBeEnabled();
-        else await expect(button, `${entry.status} ${buttonName}`).toBeDisabled();
+        if (entry.enabled.some((name) => name === buttonName)) await expect(button, `${entry.status} ${buttonName}`).toBeEnabled();
+        else await expect(button, `${entry.status} ${buttonName}`).toHaveCount(0);
       }
     }
   });

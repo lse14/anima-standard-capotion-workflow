@@ -9,13 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import validate_resource_library
-
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core" / "src"))
 sys.path.insert(0, str(ROOT / "packaging" / "scripts"))
 
+import validate_resource_library
 from anima_core.resource_catalog import (
     PIXAI_TAGGER_RESOURCE_ID,
     PIXAI_TAGGER_RUNTIME,

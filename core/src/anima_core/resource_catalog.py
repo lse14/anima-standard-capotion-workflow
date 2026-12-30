@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from anima_dictionary import read_dictionary
+
 from .path_safety import PathSafetyError, canonicalize
 from .resource_catalog_package import ResourceFile, ResourcePackage
 from .resource_catalog_validation import (
@@ -440,8 +442,8 @@ def verify_tagger_dictionary_compatibility(
         return
     try:
         tags_value = json.loads(tagging_model.entrypoint("tags").read_text(encoding="utf-8"))
-        dictionary_value = json.loads(classification_index.entrypoint("dictionary").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        dictionary_value = read_dictionary(classification_index.entrypoint("dictionary"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise ResourceCatalogError("tagging model or classification dictionary is unreadable") from exc
     tag_names = tags_value.get("tag_names") if isinstance(tags_value, dict) else None
     entries = dictionary_value.get("entries") if isinstance(dictionary_value, dict) else None

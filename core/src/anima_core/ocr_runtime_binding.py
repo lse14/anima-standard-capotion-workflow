@@ -320,5 +320,38 @@ def write_runtime_binding(path: str | Path, binding: OcrRuntimeBindingV1) -> Non
     _write_immutable(Path(path), binding.to_dict(), "OCR runtime binding")
 
 
+def runtime_snapshot(binding: OcrRuntimeBindingV1) -> dict[str, object]:
+    """The device and tuning recorded with the job and shown in the UI."""
+    return {
+        "availability": "available",
+        "runtimeId": binding.runtimeId,
+        "gpuName": binding.gpuName,
+        "totalVramBytes": binding.totalVramBytes,
+        "requestedDevice": binding.requestedDevice,
+        "observedDevice": binding.observedDevice,
+        "recommended": {
+            "textDetLimitSideLen": binding.recommended.textDetLimitSideLen,
+            "textBatchSize": binding.recommended.textBatchSize,
+        },
+        "effective": {
+            "textDetLimitSideLen": binding.effectiveTextDetLimitSideLen,
+            "textBatchSize": binding.effectiveTextBatchSize,
+        },
+        "startupReason": binding.startupReason,
+    }
+
+
+def verified_runtime_binding(path: Path, ocr: dict[str, object], evidence: object) -> OcrRuntimeBindingV1:
+    """A restarted worker must not replace an existing selection or change the job's device."""
+    binding = read_runtime_binding(path)
+    if (
+        binding.requestedDevice != ocr.get("device")
+        or binding.resourceFingerprint != ocr.get("resourceFingerprint")
+        or (evidence is not None and runtime_snapshot(binding) != evidence)
+    ):
+        raise OcrExecutionError("OCR runtime binding does not match the frozen job")
+    return binding
+
+
 def read_runtime_binding(path: str | Path) -> OcrRuntimeBindingV1:
     return OcrRuntimeBindingV1.from_dict(_read_json(Path(path), "OCR runtime binding"))

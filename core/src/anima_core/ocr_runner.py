@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,15 +11,16 @@ from typing import Callable, Protocol
 
 from .contracts import ProgressEvent, SampleIssue, WorkLease, job_config_supports_ocr, job_config_supports_ocr_device, sha256_json
 from .db import StateDatabase
-from .db_scheduler import _complete_leased_sample_with_issue
 from .ocr_overlay import OcrWorkingSidecarView
+from .ocr_results import complete_ocr_warning, prepared_ocr_results, recover_ocr_prepared, stable_ocr_issue_id
 from .ocr_runtime_binding import (
     OcrExecutionError,
     OcrExecutionRequestV1,
     OcrRuntimeBindingV1,
     read_execution_request,
-    read_runtime_binding,
     recommend_tuning,
+    runtime_snapshot,
+    verified_runtime_binding,
     write_runtime_binding,
 )
 from .ocr_protocol import (
@@ -32,7 +34,6 @@ from .ocr_protocol import (
     parse_ocr_process_result,
     validate_hello_result,
     validate_outcomes_for_items,
-    validate_outcome_for_item,
 )
 from .ocr_sidecar import (
     FIXED_OCR_INFERENCE_SETTINGS,
@@ -45,14 +46,21 @@ from .ocr_sidecar import (
     with_llm_threshold,
 )
 from .overlay import OverlayError
-from .path_safety import PathSafetyError, safe_relative_path, sha256_file
-from .scheduler import BoundedScheduler, SchedulerError
+from .path_safety import (
+    ImageIdentityError,
+    PathSafetyError,
+    checked_manifest_image,
+    manifest_image_matches,
+)
+from .scheduler import QUEUE_STOP_STATUSES, BoundedScheduler, SchedulerError, queue_stop_status
 from .stdio_transport import StdioJsonlTransportError
-from .worker_protocol import ProtocolEnvelopeV1, ProtocolError
+from .worker_protocol import ProtocolEnvelopeV1, ProtocolError, encoded_item_bytes, sized_batches
 
 
 OCR_RUNTIME_ID = "ocr-paddle"
 OCR_OWNER = "ocr"
+# Repeated Paddle inference can retain host memory. Retire only between settled batches.
+OCR_PROCESS_IMAGE_LIMIT = 4096
 OCR_RESOURCE_ID = "ocr-ppocrv5-server-paddle-v1"
 OCR_FATAL_WORKER_CODES = frozenset(
     {"ocr_initialization_failed", "ocr_resource_invalid", "ocr_protocol_violation"}
@@ -82,10 +90,6 @@ class OcrRunReport:
     maxResidentLeases: int
     helloRequests: int
     processRequests: int
-
-
-def stable_ocr_issue_id(job_id: str, sample_id: int, code: str) -> str:
-    return hashlib.sha256(f"{job_id}\0{sample_id}\0ocr\0{code}".encode("utf-8")).hexdigest()
 
 
 def stream_sha256(path: str | Path, *, chunk_size: int = 1024 * 1024) -> str:
@@ -180,6 +184,7 @@ class OcrRunner:
         binding_path: str | Path | None = None,
         total_vram_bytes: int | None = None,
         startup_reason: str | None = None,
+        renew_transport: Callable[[], OcrTransport] | None = None,
         progress_consumer: Callable[[ProgressEvent], None] | None = None,
         message_id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -190,6 +195,7 @@ class OcrRunner:
         self.database = database
         self.scheduler = scheduler
         self.transport = transport
+        self._renew_transport = renew_transport
         self.sidecar_view = sidecar_view
         self.job_id = job_id
         self.worker_instance_id = worker_instance_id
@@ -204,6 +210,7 @@ class OcrRunner:
         self._execution_tuning: tuple[int, int] | None = None
         self._selection_recommendation = None
         self.progress_consumer = progress_consumer
+        self._last_running_progress: float | None = None
         self.message_id_factory = message_id_factory or (lambda: f"ocr-{uuid.uuid4().hex}")
         self.max_resident_leases = 0
         self.hello_requests = 0
@@ -269,6 +276,8 @@ class OcrRunner:
             raise self._fatal("ocr_protocol_violation", "OCR response envelope identity mismatch")
         if response.method == "error":
             code = response.payload.get("code")
+            if method == "process_batch" and code == "ocr_source_fingerprint_mismatch":
+                raise self._fatal(code, "OCR could not verify a source image.")
             if code == "ocr_initialization_failed":
                 message = OCR_CUDA_FAILURE_MESSAGE if self.runtime_id == "ocr-paddle-gpu" else OCR_CPU_FAILURE_MESSAGE
             else:
@@ -327,12 +336,16 @@ class OcrRunner:
         *,
         ocr: dict[str, object],
         hello_result: OcrHelloResultV1 | None,
+        expected: OcrRuntimeBindingV1 | None = None,
     ) -> OcrRuntimeBindingV1:
         if self.binding_path is None:
             raise self._fatal("ocr_protocol_violation", "OCR runtime binding path is unavailable")
         try:
-            if self.binding_path.exists():
-                binding = read_runtime_binding(self.binding_path)
+            evidence = self.database.get_runtime_evidence(self.job_id).get("ocr")
+            if expected is not None or evidence is not None or self.binding_path.exists():
+                binding = verified_runtime_binding(self.binding_path, ocr, evidence)
+                if expected is not None and binding != expected:
+                    raise OcrExecutionError("OCR runtime binding changed during processing")
                 if (
                     binding.runtimeId != self.runtime_id
                     or binding.runtimeFingerprint != self.runtime_fingerprint
@@ -414,35 +427,25 @@ class OcrRunner:
             raise self._fatal("ocr_protocol_violation", "OCR runtime binding is unavailable or invalid") from exc
 
     def _persist_runtime_evidence(self, binding: OcrRuntimeBindingV1) -> None:
-        self.database.set_runtime_evidence(self.job_id, "ocr", {
-            "availability": "available",
-            "runtimeId": binding.runtimeId,
-            "gpuName": binding.gpuName,
-            "totalVramBytes": binding.totalVramBytes,
-            "requestedDevice": binding.requestedDevice,
-            "observedDevice": binding.observedDevice,
-            "recommended": {
-                "textDetLimitSideLen": binding.recommended.textDetLimitSideLen,
-                "textBatchSize": binding.recommended.textBatchSize,
-            },
-            "effective": {
-                "textDetLimitSideLen": binding.effectiveTextDetLimitSideLen,
-                "textBatchSize": binding.effectiveTextBatchSize,
-            },
-            "startupReason": binding.startupReason,
-        })
+        self.database.set_runtime_evidence(self.job_id, "ocr", runtime_snapshot(binding))
 
     def _publish(self, status: str, attempt: int = 0, *, message: str | None = None) -> None:
+        if status == "running" and message is None:
+            now = time.monotonic()
+            if self._last_running_progress is not None and now - self._last_running_progress < 0.25:
+                return
+            self._last_running_progress = now
+        job = self.database.get_job(self.job_id)
         summary = self.database.module_summary(self.job_id, "ocr")
         settled = int(summary["completed"] + summary["failed"] + summary["skipped"])
         event = ProgressEvent(
             self.job_id,
-            int(self.database.get_job(self.job_id)["last_event_id"]) + 1,
+            int(job["last_event_id"]) + 1,
             "ocr",
             status,  # type: ignore[arg-type]
             settled,
             int(summary["total"]),
-            str(self.database.get_job(self.job_id)["config_hash"]),
+            str(job["config_hash"]),
             attempt,
             message=message,
         )
@@ -465,10 +468,10 @@ class OcrRunner:
         )
 
     def _maybe_reuse(self, relative_path: str, *, image_size: int, image_sha256: str, threshold: float) -> bytes | None:
-        raw = self.sidecar_view.read_bytes(relative_path)
-        if raw is None:
-            return None
         try:
+            raw = self.sidecar_view.read_bytes(relative_path)
+            if raw is None:
+                return None
             sidecar = parse_ocr_sidecar(raw, expected_relative_image_path=relative_path)
         except OcrSidecarError:
             return None
@@ -483,60 +486,83 @@ class OcrRunner:
         rewritten = with_llm_threshold(sidecar, threshold)
         return serialize_ocr_sidecar(rewritten)
 
-    def _work_item(
-        self,
-        lease: WorkLease,
-        row: object,
-        *,
-        image_size: int,
-        image_sha256: str,
-    ) -> OcrWorkItemV1:
-        relative_path = str(row["relative_image_path"])
-        dataset_root = Path(str(self.database.get_job(self.job_id)["dataset_root"]))
-        image_path = dataset_root / Path(relative_path.replace("\\", os.sep))
-        return OcrWorkItemV1.from_dict(
-            {
-                "schemaVersion": 1,
-                "sampleId": lease.sampleId,
-                "leaseId": lease.leaseId,
-                "relativeImagePath": relative_path,
-                "imagePath": str(image_path.resolve()),
-                "imageSize": image_size,
-                "imageSha256": image_sha256,
-            }
-        )
+    def _source_failure(self, lease: WorkLease, row: object, *, changed: bool) -> None:
+        code = "ocr_source_fingerprint_mismatch" if changed else "ocr_image_missing"
+        message = "The source image changed after preflight." if changed else "The source image is missing or unreadable."
+        self.scheduler.fail_with_issue(lease, SampleIssue(
+            issueId=stable_ocr_issue_id(self.job_id, lease.sampleId, code),
+            jobId=self.job_id, sampleId=lease.sampleId, relativeImagePath=str(row["relative_image_path"]),
+            moduleId="ocr", code=code, severity="error", blocking=True, retriable=not changed,
+            repairStartModule="ocr", message=message, attempt=lease.attempt,
+        ))
 
-    def _issue(self, lease: WorkLease, row: object, sidecar: OcrSidecar) -> None:
-        if sidecar.error is None:
-            raise self._fatal("ocr_protocol_violation", "OCR failed sidecar has no error")
-        issue = SampleIssue(
-            issueId=stable_ocr_issue_id(self.job_id, lease.sampleId, sidecar.error.code),
-            jobId=self.job_id,
-            sampleId=lease.sampleId,
-            relativeImagePath=str(row["relative_image_path"]),
-            moduleId="ocr",
-            code=sidecar.error.code,
-            severity="warning",
-            blocking=False,
-            retriable=sidecar.error.retriable,
-            repairStartModule="ocr",
-            message=sidecar.error.message[:1024],
-            attempt=lease.attempt,
-        )
-        if not lease.leaseId:
-            raise self._fatal("ocr_protocol_violation", "OCR completion requires a lease")
+    def _source_path(self, row: object) -> Path:
         try:
-            _complete_leased_sample_with_issue(
-                self.database,
-                self.job_id,
-                "ocr",
-                lease.sampleId,
-                lease_id=lease.leaseId,
-                issue=issue,
-                allowed_statuses=("prepared",),
+            return checked_manifest_image(self.sidecar_view.dataset_root, row)
+        except PathSafetyError as exc:
+            raise self._fatal("ocr_protocol_violation", "OCR image path is unsafe") from exc
+
+    def _work_item(self, lease: WorkLease, row: object) -> OcrWorkItemV1 | None:
+        try:
+            image_path = self._source_path(row)
+            digest = stream_sha256(image_path)
+            if not manifest_image_matches(self.sidecar_view.dataset_root, row):
+                raise ImageIdentityError("OCR image changed while hashing")
+        except (OSError, ImageIdentityError) as exc:
+            self._source_failure(lease, row, changed=isinstance(exc, ImageIdentityError))
+            return None
+        return OcrWorkItemV1.from_dict({
+            "schemaVersion": 1,
+            "sampleId": lease.sampleId,
+            "leaseId": lease.leaseId,
+            "relativeImagePath": str(row["relative_image_path"]),
+            "imagePath": str(image_path),
+            "imageSize": int(row["image_size"]),
+            "imageSha256": digest,
+        })
+
+    def _isolate_rejected_sources(
+        self, batch: list[tuple[WorkLease, object, OcrWorkItemV1]], active: list[WorkLease],
+    ) -> bool:
+        # This worker exits without returning any item on a fingerprint error.
+        # Retry intact inputs only if we can independently identify a bad one.
+        before = len(active)
+        for lease, row, original in batch:
+            current = self._work_item(lease, row)
+            if current is not None:
+                if current.imageSha256 == original.imageSha256:
+                    continue
+                self._source_failure(lease, row, changed=True)
+            active.remove(lease)
+            self._publish("running", lease.attempt)
+        if len(active) == before:
+            return False
+        for lease in active:
+            self.scheduler.release_unstarted(lease)
+        active.clear()
+        return True
+
+    def _store_result(
+        self, lease: WorkLease, row: object, payload: bytes, sidecar: OcrSidecar | None = None,
+    ) -> None:
+        try:
+            self._source_path(row)
+        except (OSError, ImageIdentityError) as exc:
+            self._source_failure(lease, row, changed=isinstance(exc, ImageIdentityError))
+            return
+        self._persist_sidecar(lease, str(row["relative_image_path"]), payload)
+        if sidecar is not None and sidecar.status == "failed":
+            self._issue(lease, sidecar)
+        else:
+            self.scheduler.complete(lease)
+
+    def _issue(self, lease: WorkLease, sidecar: OcrSidecar) -> None:
+        try:
+            complete_ocr_warning(
+                self.database, self.job_id, lease.sampleId, lease.leaseId, lease.attempt, sidecar,
             )
         except ValueError as exc:
-            raise self._fatal("ocr_protocol_violation", "OCR completion with issue does not belong to an active lease") from exc
+            raise self._fatal("ocr_protocol_violation", "OCR warning could not be settled") from exc
 
     def _persist_sidecar(self, lease: WorkLease, relative_path: str, payload: bytes) -> None:
         if not lease.leaseId:
@@ -546,99 +572,21 @@ class OcrRunner:
         self.scheduler.stage_prepared(lease, relative_path=relative, sha256=digest)
         self.sidecar_view.layout.commit_ocr_prepared(relative, digest, relative_path)
 
-    def _recover_prepared_sidecars(self) -> None:
-        """Commit and settle OCR outputs persisted before an in-process worker restart."""
-        cursor: int | None = None
-        while True:
-            page = self.database.recovery_state_page(self.job_id, after_sample_id=cursor, limit=500)
-            if not page:
-                return
-            for row in page:
-                if row["current_module_id"] != "ocr" or row["status"] != "prepared":
-                    continue
-                lease_id = row["lease_id"]
-                relative = row["prepared_artifact_relative_path"]
-                digest = row["prepared_artifact_sha256"]
-                if not isinstance(lease_id, str) or not isinstance(relative, str) or not isinstance(digest, str):
-                    raise self._fatal("ocr_protocol_violation", "OCR prepared state is incomplete")
-                try:
-                    valid_path = safe_relative_path(relative) == f"prepared\\ocr\\{lease_id}.json"
-                except PathSafetyError as exc:
-                    raise self._fatal("ocr_protocol_violation", "OCR prepared state path is invalid") from exc
-                if not valid_path:
-                    raise self._fatal("ocr_protocol_violation", "OCR prepared state identity is invalid")
-                target = self.sidecar_view.layout.ocr_sidecar_path(str(row["relative_image_path"]))
-                prepared = self.sidecar_view.layout.resolve_prepared(relative)
-                if target.is_file():
-                    if sha256_file(target) != digest:
-                        raise self._fatal("ocr_protocol_violation", "OCR committed sidecar digest is invalid")
-                    payload = target.read_bytes()
-                    if prepared.is_file() and sha256_file(prepared) == digest:
-                        prepared.unlink()
-                else:
-                    if not prepared.is_file() or sha256_file(prepared) != digest:
-                        raise self._fatal("ocr_protocol_violation", "OCR prepared sidecar digest is invalid")
-                    payload = prepared.read_bytes()
-                    committed = self.sidecar_view.layout.commit_ocr_prepared(
-                        relative, digest, str(row["relative_image_path"]),
-                    )
-                    if sha256_file(committed) != digest:
-                        raise self._fatal("ocr_protocol_violation", "OCR prepared sidecar commit digest is invalid")
-                try:
-                    sidecar = parse_ocr_sidecar(
-                        payload, expected_relative_image_path=str(row["relative_image_path"]),
-                    )
-                except OcrSidecarError as exc:
-                    raise self._fatal("ocr_protocol_violation", "OCR prepared sidecar is invalid") from exc
-                if sidecar.image.sizeBytes != int(row["image_size"]):
-                    raise self._fatal("ocr_protocol_violation", "OCR prepared sidecar image identity is invalid")
-                lease = WorkLease(
-                    jobId=self.job_id,
-                    moduleId="ocr",
-                    sampleId=int(row["sample_id"]),
-                    status="leased",
-                    attempt=int(row["attempt"]),
-                    configHash=str(self.database.get_job(self.job_id)["config_hash"]),
-                    leaseId=lease_id,
-                    workerInstanceId=str(row["worker_instance_id"]),
-                    leaseExpiresAt=str(row["lease_expires_at"]),
-                )
-                if sidecar.status == "failed":
-                    self._issue(lease, row, sidecar)
-                else:
-                    self.scheduler.complete(lease)
-            cursor = int(page[-1]["sample_id"])
-
-    def _process_with_worker(
-        self,
-        lease: WorkLease,
-        row: object,
-        item: OcrWorkItemV1,
-        *,
-        hello: OcrHelloRequestV1,
-        config_hash: str,
-        threshold: float,
-    ) -> OcrSidecar:
-        self.process_requests += 1
+    def _recover_prepared_sidecars(self, ocr: dict[str, object]) -> None:
         try:
-            request = OcrProcessRequestV1.from_dict(
-                {"schemaVersion": 1, "payloadType": "ocr_process_request", "items": [item.to_dict()]}
-            )
-            outcomes = parse_ocr_process_result(
-                self._exchange("process_batch", request.to_dict(), config_hash)
-            )
-            if len(outcomes) != 1:
-                raise OcrProtocolError("OCR worker returned an unexpected number of outcomes")
-            outcome = outcomes[0]
-            validate_outcome_for_item(outcome, item)
-            return _sidecar_from_outcome(
-                outcome,
-                threshold=threshold,
-                resource_fingerprint=self.resource_fingerprint,
-                inference_settings=self.inference_settings,
-            )
-        except OcrProtocolError as exc:
-            raise self._fatal("ocr_protocol_violation", str(exc)) from exc
+            for sample_id, lease_id, relative, digest in prepared_ocr_results(self.database, self.job_id):
+                result = recover_ocr_prepared(
+                    self.database, self.sidecar_view.layout, self.job_id, sample_id, relative, digest, ocr,
+                )
+                if result == "settled":
+                    continue
+                if result is not True:
+                    raise self._fatal("ocr_protocol_violation", "OCR prepared sidecar is missing or damaged")
+                self.database.complete_leased_sample_and_count(
+                    self.job_id, "ocr", sample_id, lease_id=lease_id, allowed_statuses=("prepared",),
+                )
+        except (ValueError, OverlayError) as exc:
+            raise self._fatal("ocr_protocol_violation", "OCR sidecar recovery failed validation") from exc
 
     def _process_batch_with_worker(
         self,
@@ -678,6 +626,9 @@ class OcrRunner:
         self._started = True
         active: list[WorkLease] = []
         initialized = False
+        worker_exited = False
+        binding: OcrRuntimeBindingV1 | None = None
+        processed_by_worker = 0
         try:
             config_hash, ocr, threshold, schema_version = self._config()
             if type(ocr.get("enabled")) is not bool:
@@ -695,11 +646,13 @@ class OcrRunner:
             ):
                 raise self._fatal("ocr_resource_invalid", "frozen OCR resource no longer matches")
             force_reprocess = ocr.get("forceReprocess") is True
-            self._recover_prepared_sidecars()
+            self._recover_prepared_sidecars(ocr)
             hello: OcrHelloRequestV1
             if job_config_supports_ocr_device(schema_version):
-                if self.binding_path and self.binding_path.exists():
-                    self._v7_binding(ocr=ocr, hello_result=None)
+                if self.database.get_runtime_evidence(self.job_id).get("ocr") is not None or (
+                    self.binding_path and self.binding_path.exists()
+                ):
+                    binding = self._v7_binding(ocr=ocr, hello_result=None)
                 else:
                     request = read_execution_request(
                         self.binding_path.with_name("ocr-execution-request-v1.json")
@@ -734,30 +687,48 @@ class OcrRunner:
                     execution_tuning=self._execution_tuning,
                 )
                 hello_result = self._initialize_worker(hello, config_hash)
-                self._v7_binding(ocr=ocr, hello_result=hello_result)
+                binding = self._v7_binding(ocr=ocr, hello_result=hello_result, expected=binding)
                 initialized = True
             else:
                 hello = self._hello_request(config_hash)
             self._publish("running")
             while True:
                 job = self.database.get_job(self.job_id)
-                if job["status"] in {"cancelling", "paused"}:
+                if job["status"] in QUEUE_STOP_STATUSES:
                     return self._report(str(job["status"]))
                 if job["status"] != "running" or job["current_module_id"] != "ocr":
                     raise self._fatal("ocr_protocol_violation", "OCR job state changed")
+                if (
+                    (worker_exited or processed_by_worker >= OCR_PROCESS_IMAGE_LIMIT)
+                    and self._renew_transport is not None
+                    and binding is not None
+                    and self.database.count_module_unsettled(self.job_id, "ocr")
+                ):
+                    if self.scheduler.claim_gate is not None and (stopped := self.scheduler.claim_gate()):
+                        return self._report(stopped)
+                    self.transport = self._renew_transport()
+                    self.worker_instance_id = f"ocr-{uuid.uuid4().hex}"
+                    hello_result = self._initialize_worker(hello, config_hash)
+                    self._v7_binding(ocr=ocr, hello_result=hello_result, expected=binding)
+                    processed_by_worker = 0
+                    worker_exited = False
+                    # A pause or cancellation may have arrived during model startup.
+                    continue
                 active = self.scheduler.claim_batch(self.job_id, "ocr", self.worker_instance_id, config_hash)
                 self.max_resident_leases = max(self.max_resident_leases, len(active))
                 if not active:
+                    if stopped := queue_stop_status(self.database, self.job_id):
+                        return self._report(stopped)
                     if self.database.count_module_unsettled(self.job_id, "ocr"):
                         raise self._fatal("ocr_protocol_violation", "OCR scheduler has no claimable lease")
                     summary = self.database.module_summary(self.job_id, "ocr")
                     status = self.scheduler.finish_module(self.job_id, "ocr", with_issues=int(summary["issue_count"]) > 0)
                     self._publish(status)
                     return self._report(status)
-                pending: list[tuple[WorkLease, object, OcrWorkItemV1, str]] = []
+                pending: list[tuple[WorkLease, object, OcrWorkItemV1]] = []
                 for lease in active[:]:
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         for pending_lease in active:
                             self.scheduler.release_unstarted(pending_lease)
                         active = []
@@ -769,36 +740,24 @@ class OcrRunner:
                         lease_id=str(lease.leaseId),
                         worker_instance_id=self.worker_instance_id,
                     )
-                    relative_path = str(row["relative_image_path"])
-                    image_path = Path(str(self.database.get_job(self.job_id)["dataset_root"])) / Path(relative_path.replace("\\", os.sep))
-                    image_size = image_path.stat().st_size
-                    image_sha256 = stream_sha256(image_path)
-                    if not force_reprocess:
-                        reused = self._maybe_reuse(
-                            relative_path,
-                            image_size=image_size,
-                            image_sha256=image_sha256,
+                    item = self._work_item(lease, row)
+                    if item is not None:
+                        reused = None if force_reprocess else self._maybe_reuse(
+                            item.relativeImagePath,
+                            image_size=item.imageSize,
+                            image_sha256=item.imageSha256,
                             threshold=threshold,
                         )
-                        if reused is not None:
-                            self._persist_sidecar(lease, relative_path, reused)
-                            self.scheduler.complete(lease)
-                            active.remove(lease)
-                            self._publish("running", lease.attempt)
+                        if reused is None:
+                            pending.append((lease, row, item))
                             continue
-                    if not initialized:
-                        self._initialize_worker(hello, config_hash)
-                        initialized = True
-                    item = self._work_item(
-                        lease,
-                        row,
-                        image_size=image_size,
-                        image_sha256=image_sha256,
-                    )
-                    pending.append((lease, row, item, relative_path))
-                if pending:
+                        self._store_result(lease, row, reused)
+                    active.remove(lease)
+                    self._publish("running", lease.attempt)
+                # Reserve space for result identity and error metadata as well as the request.
+                for batch in sized_batches((encoded_item_bytes(entry[2].to_dict()) + 256, entry) for entry in pending):
                     job = self.database.get_job(self.job_id)
-                    if job["status"] in {"cancelling", "paused"}:
+                    if job["status"] in QUEUE_STOP_STATUSES:
                         for pending_lease in active:
                             self.scheduler.release_unstarted(pending_lease)
                         active = []
@@ -813,17 +772,25 @@ class OcrRunner:
                         self.worker_instance_id,
                         [str(lease.leaseId) for lease in active if lease.leaseId],
                     )
-                    sidecars = self._process_batch_with_worker(
-                        tuple(item for _, _, item, _ in pending),
-                        config_hash=config_hash,
-                        threshold=threshold,
-                    )
-                    for (lease, row, _, relative_path), sidecar in zip(pending, sidecars, strict=True):
-                        self._persist_sidecar(lease, relative_path, serialize_ocr_sidecar(sidecar))
-                        if sidecar.status == "failed":
-                            self._issue(lease, row, sidecar)
-                        else:
-                            self.scheduler.complete(lease)
+                    try:
+                        sidecars = self._process_batch_with_worker(
+                            tuple(item for _, _, item in batch),
+                            config_hash=config_hash,
+                            threshold=threshold,
+                        )
+                    except OcrRunnerFatalError as exc:
+                        if (
+                            exc.code != "ocr_source_fingerprint_mismatch"
+                            or self._renew_transport is None
+                            or binding is None
+                            or not self._isolate_rejected_sources(batch, active)
+                        ):
+                            raise
+                        worker_exited = True
+                        break
+                    processed_by_worker += len(batch)
+                    for (lease, row, _), sidecar in zip(batch, sidecars, strict=True):
+                        self._store_result(lease, row, serialize_ocr_sidecar(sidecar), sidecar)
                         active.remove(lease)
                         self._publish("running", lease.attempt)
         except OcrRunnerFatalError as error:

@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -60,9 +61,58 @@ class StdioTransportTests(unittest.TestCase):
     def test_rejects_unterminated_or_oversized_response(self) -> None:
         for response in (b"{}", b"x" * (1_048_578) + b"\n"):
             with self.subTest(size=len(response)):
-                transport = StdioJsonlTransport(_Process(response))  # type: ignore[arg-type]
+                with StdioJsonlTransport(_Process(response)) as transport:  # type: ignore[arg-type]
+                    with self.assertRaises(StdioJsonlTransportError):
+                        transport.exchange(self._request())
+
+    def test_blocked_pipe_write_or_read_times_out_and_reaps_only_the_child(self):
+        for size in (0, 900_000):
+            with self.subTest(size=size):
+                child = "import time;time.sleep(2)"
+                process = subprocess.Popen(
+                    [sys.executable, "-B", "-I", "-c", child],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                request = self._request()
+                request.payload["test"] = "x" * size
+                start = time.monotonic()
+                with patch("anima_core.stdio_transport.DEFAULT_TIMEOUT_SECONDS", 0.25, create=True):
+                    with StdioJsonlTransport(process) as transport:
+                        with self.assertRaisesRegex(StdioJsonlTransportError, "timed out"):
+                            transport.exchange(request)
+                self.assertLess(time.monotonic() - start, 1.8)
+                self.assertIsNotNone(process.poll())
+                self.assertTrue(all(stream.closed for stream in (process.stdin, process.stdout, process.stderr)))
+
+    def test_conflicting_or_malformed_json_never_reaches_a_runner(self):
+        data = self._request().to_dict()
+        base = json.dumps(data).encode("utf8")
+        for bad in (base[:-1] + b',"payload":{"id":1}}',
+                    base.replace(b"{}", b'{"id":1,"id":2}'),
+                    base.replace(b"{}", br'{"tag":"\ud800"}'),
+                    base.replace(b"{}", b'{"score":1e999}'),
+                    base.replace(b'"caption"', b"[]"),
+                    base.replace(b'"request"', b"[]"),
+                    b"[" * 2000 + b"]" * 2000):
+            with self.subTest(frame=bad[:120]), StdioJsonlTransport(_Process(bad + b"\n")) as transport:
                 with self.assertRaises(StdioJsonlTransportError):
                     transport.exchange(self._request())
+
+    def test_worker_timeout_budget_respects_ocr_batch_and_nl_policy(self):
+        from dataclasses import replace
+        from anima_core.stdio_transport import DEFAULT_TIMEOUT_SECONDS
+        with StdioJsonlTransport(_Process(b"")) as transport:
+            request = self._request()
+            process = replace(request, method="process_batch", owner="ocr", payload={"items": [{}] * 1024})
+            self.assertGreater(transport._timeout_seconds(process), DEFAULT_TIMEOUT_SECONDS)
+            policy = {
+                "mainAttempts": 3, "backupEnabled": True, "backupAttempts": 2, "maxRequestsPerMinute": 1,
+                "connectTimeoutSeconds": 10, "readTimeoutSeconds": 600, "poolTimeoutSeconds": 30,
+                "writeTimeoutSeconds": 30,
+            }
+            transport._timeout_seconds(replace(request, owner="nl", payload={"apiPolicy": policy}))
+            nl = replace(process, owner="nl", payload={"items": [{}] * 16, "httpAttemptAllowance": 80})
+            self.assertGreaterEqual(transport._timeout_seconds(nl), 600 * 5 + 80 * 60)
 
     def test_large_worker_stderr_cannot_block_jsonl_exchange(self) -> None:
         child = (

@@ -16,8 +16,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core" / "src"))
 
-from anima_core.annotation_backup import write_backup as write_backup_impl
-from anima_core.contracts import JobConfig, SampleRunState
+from anima_core.annotation_backup import BackupScope, BackupScopeError, write_backup as write_backup_impl
+from anima_core.contracts import JobConfig, SampleRunState, sha256_json
 from anima_core.commit_journal import CommitJournal, CommitJournalError, load as load_journal
 from anima_core.db import StateDatabase
 from anima_core.export_commit import ExportCommitCoordinator, ExportCommitError
@@ -63,6 +63,68 @@ def _ocr_sidecar(relative_image_path: str, *, status: str = "success") -> bytes:
 
 
 class ExportCommitTests(unittest.TestCase):
+    def test_staging_has_bounded_parallel_writes_and_no_database_reads_off_thread(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        active = peak = produced = finished = 0
+        guard = threading.Lock()
+        main_thread = threading.get_ident()
+        def rows(_format):
+            nonlocal produced
+            self.assertEqual(threading.get_ident(), main_thread)
+            for i in range(80):
+                with guard:
+                    produced += 1
+                    self.assertLessEqual(produced - finished, 16)
+                yield str(i), {"json": ("input", "a" * 64)}
+        def write(staging, key, suffix, content):
+            nonlocal active, peak, finished
+            if suffix == ".txt":
+                return
+            with guard:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.005)
+            with guard:
+                active -= 1
+                finished += 1
+        fake = SimpleNamespace(resolve_prepared=lambda _path: Path(__file__))
+        coordinator = ExportCommitCoordinator(None, fake, job_id="job")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(coordinator, "_artifacts", rows), patch("anima_core.export_commit.replace_business_annotation", write):
+            self.assertEqual(80, coordinator._copy_to_staging(Path(tmp), "json"))
+        self.assertEqual((80, 0), (finished, active))
+        self.assertIn(peak, range(2, 5))
+
+    def test_parallel_staging_failure_joins_other_writers_before_reporting_error(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, service, job_id, dataset, layout = self._prepared_job(root, extra_images=("two.png", "three.png"))
+            try:
+                self._complete_export(db, job_id, layout, format_value="both")
+                started = threading.Event()
+                finished = threading.Event()
+                def write(stage, key, suffix, content):
+                    if key == "sample":
+                        self.assertTrue(started.wait(timeout=1))
+                        raise OSError("injected write failure")
+                    started.set()
+                    time.sleep(0.04)
+                    finished.set()
+                coordinator = ExportCommitCoordinator(db, layout, job_id=job_id)
+                with patch("anima_core.export_commit.replace_business_annotation", write):
+                    with self.assertRaisesRegex(OSError, "injected write failure"):
+                        coordinator._copy_to_staging(root / "staging", "both")
+                self.assertTrue(finished.is_set())
+                self.assertEqual(b"legacy\n", (dataset / "sample.txt").read_bytes())
+            finally:
+                db.close()
+                service.close()
+
     def test_moss_sidecar_is_schema_checked_and_exported_without_marking_its_image_unlabeled(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database, service, job_id, dataset, layout = self._prepared_job(Path(temporary))
@@ -76,8 +138,8 @@ class ExportCommitTests(unittest.TestCase):
                     "captionPreset": "moss-general",
                 })
                 database.connection.execute(
-                    "UPDATE jobs SET config_json=? WHERE job_id=?",
-                    (json.dumps(config), job_id),
+                    "UPDATE jobs SET config_json=?,config_hash=? WHERE job_id=?",
+                    (json.dumps(config), sha256_json(config), job_id),
                 )
                 moss = {
                     "caption": {
@@ -141,6 +203,8 @@ class ExportCommitTests(unittest.TestCase):
 
             invalid_values = (
                 {**value, "phase": "unknown"},
+                {**value, "state": []},
+                {**value, "phase": {}},
                 {**value, "state": "committed", "phase": "creating_stage"},
                 {key: item for key, item in value.items() if key != "updatedAt"},
                 {**value, "unexpected": True},
@@ -151,6 +215,41 @@ class ExportCommitTests(unittest.TestCase):
                 with self.subTest(invalid=invalid):
                     with self.assertRaises(CommitJournalError):
                         CommitJournal.from_value(invalid, job_id="job")
+
+    def test_recovery_rejects_a_non_object_overlay_and_caps_metadata_reads(self):
+        from anima_core.overlay import OverlayError, OVERLAY_MARKER
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = root / "dataset"
+            dataset.mkdir()
+            layout = OverlayLayout.create(dataset, "task")
+            layout.commit_journal_path().write_bytes(b" " * (2 * 1024 * 1024) + b"{}")
+            with self.assertRaisesRegex(CommitJournalError, "too large"):
+                load_journal(layout)
+            (layout.root / OVERLAY_MARKER).write_bytes(b"[]")
+            with self.assertRaises(OverlayError):
+                OverlayLayout.open_existing(layout.root, "task")
+
+    def test_pipeline_exposes_pre_swap_failure_for_immediate_recovery(self):
+        from anima_core.pipeline import PipelineService
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database, service, job_id, dataset, layout = self._prepared_job(root)
+            pipeline = PipelineService(root / "state.db", install_root=ROOT / ".runtime-build")
+            try:
+                self._complete_export(database, job_id, layout, format_value="both")
+                with patch("anima_core.export_commit.create_hardlink_staging", side_effect=OSError("disk full")):
+                    with self.assertRaises(ExportCommitError):
+                        pipeline._run(job_id, resume_current=True)
+                self.assertEqual("interrupted", database.get_job(job_id)["status"])
+                self.assertEqual("completed", database.module_summary(job_id, "export")["status"])
+                self.assertEqual(b"legacy\n", (dataset / "sample.txt").read_bytes())
+                self.assertEqual("export_recommit", pipeline.recover_job(job_id, confirmed=True)["recoveryKind"])
+            finally:
+                database.close()
+                pipeline.close()
+                service.close()
 
     def test_commit_declares_journal_before_stage_creation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -403,6 +502,143 @@ class ExportCommitTests(unittest.TestCase):
                 database.close()
                 service.close()
 
+    def test_termination_before_directory_switch_never_consumes_the_export_checkpoint(self):
+        from contextlib import closing
+
+        for phase in ("worker_finished", "space", "last_check"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                db, service, job, dataset, layout = self._prepared_job(root, extra_images=("another.png",))
+                with closing(service), closing(db), closing(PipelineService(root / "state.db")) as pipeline:
+                    self._complete_export(db, job, layout, format_value="both")
+                    before = self._business_bytes(dataset)
+                    verified = ExportCommitCoordinator._verify_capacity
+                    baseline = ExportCommitCoordinator._baseline_annotation
+                    visited = []
+                    calls = []
+
+                    def stop():
+                        calls.append(phase)
+                        db.begin_cancellation(job)
+
+                    def capacity(*args, **kwargs):
+                        verified(*args, **kwargs)
+                        if phase == "last_check":
+                            stop()
+
+                    def inspect(*args):
+                        visited.append(args[-2])
+                        return baseline(*args)
+
+                    def stop_before_capacity(*args, **kwargs):
+                        if phase == "space":
+                            stop()
+
+                    start = BoundedScheduler.start_module
+
+                    def finished(*args, **kwargs):
+                        state = start(*args, **kwargs)
+                        if phase == "worker_finished":
+                            stop()
+                        return state
+
+                    with patch.object(BoundedScheduler, "start_module", finished), patch.object(
+                        ExportCommitCoordinator, "_verify_capacity", capacity,
+                    ), patch.object(
+                        ExportCommitCoordinator, "_probe_hardlink_support", side_effect=stop_before_capacity,
+                    ), patch.object(ExportCommitCoordinator, "_baseline_annotation", side_effect=inspect):
+                        pipeline._thread_main(job, resume_current=True)
+                    self.assertEqual([phase], calls)
+                    if phase == "space":
+                        self.assertFalse(visited)
+                    self.assertEqual("cancelled_recoverable", db.get_job(job)["status"])
+                    self.assertEqual("completed", db.module_summary(job, "export")["status"])
+                    self.assertIsNone(load_journal(layout))
+                    self.assertEqual(before, self._business_bytes(dataset))
+                    self.assertFalse(self._staging_residue(dataset))
+                    self.assertFalse(self._rollback_residue(dataset))
+                    with patch.object(pipeline, "_run_active_module", side_effect=AssertionError("restarted worker")):
+                        response = pipeline.recover_job(job, confirmed=True)
+                        self.assertTrue(response["started"])
+                        thread = pipeline._threads.get(job)
+                        if thread:
+                            thread.join(timeout=30)
+                    self.assertFalse(pipeline.is_running(job))
+                    self.assertEqual("succeeded", db.get_job(job)["status"])
+                    self.assertEqual(b"verified.\n", (dataset / "sample.txt").read_bytes())
+
+    def _interrupted_parent_sync(self, root, *, stop):
+        db, service, job_id, dataset, layout = self._prepared_job(root)
+        try:
+            sample = dict(db.page_samples(job_id, limit=1)[0])
+            parent = dict(db.get_job(job_id))
+            parent.update(job_id="parent", status="reviewing", overlay_root=None, commit_journal_path=None)
+            db.insert_job(parent)
+            db.insert_samples("parent", [sample])
+            db.create_repair_link(job_id, "parent")
+            db.connection.execute("INSERT INTO repair_targets VALUES (?,?,'export')", (job_id, sample["sample_id"]))
+            for owner, issue, code in [
+                ("parent", "fixed", "first"), ("parent", "open", "retry"), (job_id, "child-retry", "retry"),
+            ]:
+                db.connection.execute(
+                    """INSERT INTO issues(issue_id,job_id,sample_id,relative_image_path,module_id,code,
+                           severity,blocking,retriable,repair_start_module,message,attempt,updated_at)
+                       VALUES (?,?,?,'sample.png','export',?,'warning',0,1,'export','test',1,'now')""",
+                    (issue, owner, sample["sample_id"], code),
+                )
+                if owner == "parent":
+                    db.connection.execute("INSERT INTO repair_target_issues VALUES (?,?,?)", (job_id, sample["sample_id"], issue))
+            self._complete_export(db, job_id, layout, format_value="both")
+            original = db.resolve_repaired_parent_issues
+
+            def fail_after_issue_writes(target):
+                original(target)
+                raise stop("simulated interruption after the parent update")
+
+            with patch.object(db, "resolve_repaired_parent_issues", side_effect=fail_after_issue_writes):
+                with self.assertRaises(ExportCommitError if stop is OSError else stop):
+                    ExportCommitCoordinator(db, layout, job_id=job_id).commit()
+        finally:
+            db.close()
+            service.close()
+        self.assertEqual("committed", load_journal(layout).state)
+        self.assertEqual(b"verified.\n", (dataset / "sample.txt").read_bytes())
+        return job_id, dataset, sample["original_txt_sha256"]
+
+    def test_repair_success_and_parent_changes_are_atomic_across_interruption(self):
+        from contextlib import closing
+
+        class PowerLoss(BaseException):
+            pass
+
+        for stop in (PowerLoss, OSError):
+            with self.subTest(failure=stop), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                job, dataset, before = self._interrupted_parent_sync(root, stop=stop)
+                with closing(StateDatabase.open(root / "state.db")) as db:
+                    self.assertIn(db.get_job(job)["status"], {"committing", "interrupted"})
+                    self.assertEqual(before, db.page_samples("parent", limit=1)[0]["original_txt_sha256"])
+                    self.assertIsNone(db.connection.execute("SELECT resolved_at FROM issues WHERE issue_id='fixed'").fetchone()[0])
+                    self.assertEqual(1, db.connection.execute("SELECT attempt FROM issues WHERE issue_id='open'").fetchone()[0])
+                identity = dataset.stat().st_ino
+                with closing(PipelineService(root / "state.db")) as pipeline:
+                    if stop is OSError:
+                        with patch("anima_core.pipeline.BoundedScheduler.start_module", side_effect=AssertionError("reran worker")):
+                            result = pipeline.recover_job(job, confirmed=True)
+                        self.assertFalse(result["started"])
+                        self.assertEqual("succeeded", result["status"])
+                    pipeline.startup_recovery()
+                    pipeline.startup_recovery()
+                with closing(StateDatabase.open(root / "state.db")) as db:
+                    self.assertEqual("succeeded", db.get_job(job)["status"])
+                    digest = hashlib.sha256((dataset / "sample.txt").read_bytes()).hexdigest()
+                    self.assertEqual(digest, db.page_samples("parent", limit=1)[0]["original_txt_sha256"])
+                    self.assertIsNotNone(db.connection.execute("SELECT resolved_at FROM issues WHERE issue_id='fixed'").fetchone()[0])
+                    self.assertEqual(2, db.connection.execute("SELECT attempt FROM issues WHERE issue_id='open'").fetchone()[0])
+                    self.assertEqual(identity, dataset.stat().st_ino)
+                    self.assertIsNone(db.get_job(job)["overlay_root"])
+                    self.assertIsNone(db.connection.execute("SELECT 1 FROM dataset_claims").fetchone())
+
     def test_repair_export_artifact_groups_only_include_repair_targets(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database, service, job_id, dataset, layout = self._prepared_job(
@@ -588,6 +824,56 @@ class ExportCommitTests(unittest.TestCase):
                 database.close()
                 service.close()
 
+    def test_commit_omits_only_annotations_about_to_be_replaced(self):
+        from anima_core.export_staging import replace_business_annotation
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database, service, job_id, dataset, layout = self._prepared_job(Path(temporary))
+            try:
+                extra = dataset / "other.txt"
+                extra.write_bytes(b"keep")
+                self._complete_export(database, job_id, layout, format_value="both")
+                checked = []
+
+                def observe(stage, key, suffix, content):
+                    self.assertFalse((stage / (key + suffix)).exists())
+                    self.assertTrue((stage / "other.txt").samefile(extra))
+                    checked.append(suffix)
+                    replace_business_annotation(stage, key, suffix, content)
+
+                reports = []
+                with patch("anima_core.export_commit.replace_business_annotation", observe):
+                    ExportCommitCoordinator(
+                        database, layout, job_id=job_id,
+                        report=lambda phase, done, total: reports.append((phase, done, total)),
+                    ).commit()
+                self.assertCountEqual([".txt", ".json"], checked)
+                self.assertIn(("creating_stage", 2, None), reports)
+                self.assertIn(("writing_annotations", 1, 1), reports)
+                self.assertIn(("copying_unlabeled", 1, 1), reports)
+                self.assertIn(("verifying_baseline", 1, 1), reports)
+                self.assertIn(("writing_backup", 1, 1), reports)
+                self.assertIn(("verifying_backup", 2, 2), reports)
+                self.assertEqual(("cleanup", 0, None), reports[-1])
+                self.assertEqual(b"keep", extra.read_bytes())
+            finally:
+                database.close()
+                service.close()
+
+    def test_commit_rejects_missing_sample_after_planning_omissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            database, service, job_id, dataset, layout = self._prepared_job(Path(temporary))
+            try:
+                self._complete_export(database, job_id, layout, format_value="both")
+                commit = ExportCommitCoordinator(database, layout, job_id=job_id)
+                with patch.object(commit, "_artifacts", return_value=iter(())):
+                    with self.assertRaises(ExportCommitError):
+                        commit.commit()
+                self.assertEqual(b"legacy\n", (dataset / "sample.txt").read_bytes())
+            finally:
+                database.close()
+                service.close()
+
     def test_incomplete_artifact_index_preserves_owned_pre_swap_stage(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database, service, job_id, dataset, layout = self._prepared_job(Path(temporary))
@@ -691,8 +977,31 @@ class ExportCommitTests(unittest.TestCase):
                 self.assertEqual("committed", json.loads(layout.commit_journal_path().read_text(encoding="utf-8"))["state"])
                 self.assertEqual([], self._staging_residue(dataset))
                 self.assertEqual([], self._rollback_residue(dataset))
+                self.assertEqual("succeeded", database.get_job(job_id)["status"])
             finally:
                 database.close()
+                service.close()
+
+    def test_staging_streams_and_checks_the_bytes_it_actually_publishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, dataset, layout = self._prepared_job(Path(temporary))
+            try:
+                self._complete_export(db, job, layout, format_value="both")
+                runner = ExportCommitCoordinator(db, layout, job_id=job)
+                stage = Path(temporary) / "test-stage"
+                stage.mkdir()
+                with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                    self.assertEqual(1, runner._copy_to_staging(stage, "both"))
+                original = (stage / "sample.json").read_bytes()
+                _, files = next(runner._artifacts("both"))
+                source = layout.resolve_prepared(files["json"][0])
+                source.write_bytes(b"changed")
+                with self.assertRaises(ExportCommitError):
+                    runner._copy_to_staging(stage, "both")
+                self.assertEqual(original, (stage / "sample.json").read_bytes())
+                self.assertEqual(b'{"legacy":true}\n', (dataset / "sample.json").read_bytes())
+            finally:
+                db.close()
                 service.close()
 
     def test_staging_write_failure_preserves_owned_pre_swap_stage(self) -> None:
@@ -754,6 +1063,108 @@ class ExportCommitTests(unittest.TestCase):
                 database.close()
                 service.close()
 
+    def test_changed_image_never_receives_another_images_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db, service, job, dataset, layout = self._prepared_job(Path(temporary))
+            try:
+                self._complete_export(db, job, layout, format_value="both")
+                Image.new("RGB", (3, 3), "red").save(dataset / "sample.png")
+                changed = (dataset / "sample.png").read_bytes()
+                with self.assertRaises(ExportCommitError):
+                    ExportCommitCoordinator(db, layout, job_id=job).commit()
+                self.assertEqual(changed, (dataset / "sample.png").read_bytes())
+                self.assertEqual(b'{"legacy":true}\n', (dataset / "sample.json").read_bytes())
+            finally:
+                db.close()
+                service.close()
+
+    def test_recovery_never_removes_an_unrelated_sibling_named_in_a_journal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset, unrelated = root / "dataset", root / "user-folder"
+            dataset.mkdir()
+            unrelated.mkdir()
+            sentinel = unrelated / "photo.png"
+            sentinel.write_bytes(b"keep me")
+            layout = OverlayLayout.create(dataset, "task")
+            journal = CommitJournal(
+                "task", "committed", dataset, unrelated, root / ".dataset.anima-rollback-task",
+                root / ".dataset.anima-backups" / "task.zip",
+            )
+            layout.write_journal(journal.to_value())
+            with self.assertRaises((CommitJournalError, ExportCommitError)):
+                ExportCommitCoordinator.recover(layout)
+            self.assertEqual(b"keep me", sentinel.read_bytes())
+
+    def test_recovery_never_adopts_a_replaced_stage_or_rollback(self):
+        from anima_core.commit_journal import write as real_write
+
+        class PowerLoss(BaseException):
+            pass
+
+        for target in ("staging_root", "rollback_root"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                db, service, job, dataset, layout = self._prepared_job(Path(temporary))
+                try:
+                    self._complete_export(db, job, layout, format_value="both")
+                    def interrupt(current_layout, journal):
+                        real_write(current_layout, journal)
+                        if journal.state == "rollback_created":
+                            raise PowerLoss
+
+                    with patch("anima_core.export_commit.write_journal", interrupt), self.assertRaises(PowerLoss):
+                        ExportCommitCoordinator(db, layout, job_id=job).commit()
+                    journal = load_journal(layout)
+                    directory = getattr(journal, target)
+                    moved = directory.with_name("moved-away")
+                    directory.rename(moved)
+                    directory.mkdir()
+                    sentinel = directory / "unrelated.txt"
+                    sentinel.write_bytes(b"keep me")
+                    with self.assertRaises(ExportCommitError):
+                        ExportCommitCoordinator.recover(layout)
+                    self.assertFalse(dataset.exists())
+                    self.assertEqual(b"keep me", sentinel.read_bytes())
+                    sentinel.unlink()
+                    directory.rmdir()
+                    moved.rename(directory)
+                    self.assertEqual("committed", ExportCommitCoordinator.recover(layout))
+                    self.assertTrue((dataset / "sample.png").is_file())
+                    self.assertFalse(journal.rollback_root.exists())
+                finally:
+                    db.close()
+                    service.close()
+
+    def test_commit_refuses_replaced_stage_and_never_cleans_up_a_foreign_rollback(self):
+        from anima_core.commit_journal import write as real_write
+        for target in ("stage", "rollback"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                db, service, job, dataset, layout = self._prepared_job(Path(temporary))
+                try:
+                    self._complete_export(db, job, layout, format_value="both")
+                    injected = []
+                    def replace_directory(current_layout, journal):
+                        real_write(current_layout, journal)
+                        if injected or (journal.state != ("backup_verified" if target == "stage" else "committed")):
+                            return
+                        directory = journal.staging_root if target == "stage" else journal.rollback_root
+                        directory.rename(directory.with_name("moved-away"))
+                        directory.mkdir()
+                        injected.append(directory / "unrelated.txt")
+                        injected[0].write_bytes(b"keep me")
+                    with patch("anima_core.export_commit.write_journal", replace_directory):
+                        coordinator = ExportCommitCoordinator(db, layout, job_id=job)
+                        if target == "stage":
+                            with self.assertRaises(ExportCommitError):
+                                coordinator.commit()
+                            self.assertEqual(b"legacy\n", (dataset / "sample.txt").read_bytes())
+                        else:
+                            coordinator.commit()
+                    self.assertEqual(b"keep me", injected[0].read_bytes())
+                finally:
+                    db.close()
+                    service.close()
+
     def test_externally_changed_baseline_annotation_aborts_before_any_directory_switch(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database, service, job_id, dataset, layout = self._prepared_job(Path(temporary))
@@ -772,6 +1183,217 @@ class ExportCommitTests(unittest.TestCase):
             finally:
                 database.close()
                 service.close()
+
+    def test_new_content_for_an_initially_empty_annotation_blocks_backup_and_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service, job, dataset, layout = self._prepared_job(Path(tmp), unlabeled_images=("no_label.png",))
+            try:
+                self._complete_export(db, job, layout, format_value="both")
+                external = dataset / "no_label.txt"
+                before = self._business_bytes(dataset)
+                payload = b"written after the baseline check"
+
+                def late_write(*args, **kwargs):
+                    external.write_bytes(payload)
+                    return write_backup_impl(*args, **kwargs)
+
+                with patch("anima_core.export_commit.write_backup", late_write):
+                    with self.assertRaisesRegex(ExportCommitError, "before directory switching") as stopped:
+                        ExportCommitCoordinator(db, layout, job_id=job).commit()
+                self.assertIsInstance(stopped.exception.__cause__, BackupScopeError)
+                self.assertEqual({**before, "no_label.txt": payload}, self._business_bytes(dataset))
+                self._assert_preserved_pre_swap(db, job, dataset, layout, state="staged", phase="writing_backup")
+            finally:
+                db.close()
+                service.close()
+
+    def test_recommit_checks_archived_blank_bytes_in_chunks_and_rejects_nonblank_or_invalid_utf8(self):
+        from anima_core.export_recommit import ExportRecommitService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [{"sample_id": 1, "in_processing_scope": True, "annotation_key": "item",
+                     "original_txt_sha256": None, "original_json_sha256": None}]
+            page = lambda cursor: [] if cursor else rows
+            scope = BackupScope("job", page, check_baseline=True)
+            # The UTF-8 space spans the 256 KiB read boundary. A previous backup
+            # without a job marker is allowed only when the original bytes match.
+            spaces = b"\xef\xbb\xbf" + b" " * (256 * 1024 - 4) + "\u3000\r\n".encode()
+            for i, (data, allowed) in enumerate((
+                (b"", True), (spaces, True), (spaces + b"x", False), (b"\xff", False),
+            )):
+                with self.subTest(case=i):
+                    (root / "item.txt").write_bytes(data)
+                    backup = write_backup_impl(root, root / f"backup-{i}.zip", page)
+                    result = ExportRecommitService._backup_state(backup, scope)
+                    self.assertEqual("valid" if allowed else "invalid", result["state"])
+                    self.assertEqual(allowed, result["cleanupSafe"])
+                    self.assertTrue(backup.is_file())
+
+    def test_capacity_includes_prepared_output_before_creating_commit_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service, job, dataset, layout = self._prepared_job(Path(tmp))
+            try:
+                self._complete_export(db, job, layout, format_value="both")
+                _, digest = layout.write_prepared("export", "lease-1-txt", ".txt", b"new " * 40000)
+                db.connection.execute("UPDATE export_artifacts SET sha256=? WHERE kind='txt'", (digest,))
+                before = self._business_bytes(dataset)
+                unknown = dataset / "keep.txt"
+                unknown.write_bytes(b"not a target")
+                usage = shutil.disk_usage(dataset)._replace(free=100000)
+                with patch("anima_core.export_commit.shutil.disk_usage", return_value=usage):
+                    with self.assertRaisesRegex(ExportCommitError, "free bytes"):
+                        ExportCommitCoordinator(db, layout, job_id=job).commit()
+                self.assertEqual([], self._staging_residue(dataset))
+                self.assertIsNone(load_journal(layout))
+                self.assertEqual({**before, "keep.txt": b"not a target"}, self._business_bytes(dataset))
+            finally:
+                db.close()
+                service.close()
+
+    def test_capacity_and_baseline_overlap_file_checks_without_moving_database_or_progress(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service, job, dataset, layout = self._prepared_job(
+                Path(tmp), extra_images=tuple(f"other-{i}.png" for i in range(8)),
+            )
+            owner = threading.get_ident()
+            guard = threading.Lock()
+            try:
+                self._complete_export(db, job, layout, format_value="both")
+                for phase in ("checking_space", "verifying_baseline"):
+                    with self.subTest(phase=phase):
+                        progress = []
+                        active = peak = 0
+                        started = threading.Event()
+
+                        def report(name, done, total):
+                            self.assertEqual(threading.get_ident(), owner)
+                            progress.append((name, done))
+
+                        def observe(root, key, suffix):
+                            nonlocal active, peak
+                            with guard:
+                                active += 1
+                                peak = max(peak, active)
+                                if active >= 2:
+                                    started.set()
+                            try:
+                                self.assertTrue(started.wait(2))
+                                return ExportCommitCoordinator._baseline_annotation(root, key, suffix)
+                            finally:
+                                with guard:
+                                    active -= 1
+
+                        coordinator = ExportCommitCoordinator(db, layout, job_id=job, report=report)
+                        with patch.object(coordinator, "_baseline_annotation", observe):
+                            if phase == "checking_space":
+                                coordinator._verify_capacity(dataset, dataset.parent, ocr_enabled=False, moss_enabled=False)
+                                self.assertEqual((9, 9), (coordinator._backup_total, coordinator._scoped_total))
+                            else:
+                                coordinator._verify_baseline(dataset)
+                        self.assertEqual(0, active)
+                        self.assertIn(peak, range(2, 5))
+                        self.assertEqual((phase, 9), progress[-1])
+            finally:
+                db.close()
+                service.close()
+
+    def test_changed_staged_output_stops_before_publication_with_or_without_provenance(self):
+        for output, name, data, marker in (
+            ("both", "sample.json", b'{"tags":["wrong"]}', True),
+            ("json", "sample.json", b"{}", False),
+            ("both", "sample.txt", b"wrong tag", True),
+            ("flat_txt", "sample.txt", None, False),
+            ("json", "sample.txt", b"stale", False),
+            ("flat_txt", "sample.json", b"{}", False),
+        ):
+            with self.subTest(output=output, name=name), tempfile.TemporaryDirectory() as tmp:
+                database, service, job_id, dataset, layout = self._prepared_job(Path(tmp), format_value=output)
+                try:
+                    self._complete_export(database, job_id, layout, format_value=output)
+                    if marker:
+                        ReplaceOverlayWriter(database, layout, job_id).mark_provenance("sample", "a" * 64)
+                    original = self._business_bytes(dataset)
+                    image = (dataset / "sample.png").read_bytes()
+
+                    def damage_staged_output(stage, changes):
+                        target = stage / name
+                        if data is None:
+                            target.unlink()
+                        else:
+                            target.write_bytes(data)
+                        apply_provenance_changes(stage, changes)
+
+                    with patch("anima_core.export_commit.apply_provenance_changes", damage_staged_output):
+                        with self.assertRaisesRegex(ExportCommitError, "before directory switching") as caught:
+                            ExportCommitCoordinator(database, layout, job_id=job_id).commit()
+                    self.assertIn("staged export artifact", str(caught.exception.__cause__))
+                    self._assert_preserved_pre_swap(
+                        database, job_id, dataset, layout, state="staging", phase="applying_provenance",
+                    )
+                    self.assertEqual(original, self._business_bytes(dataset))
+                    self.assertEqual(image, (dataset / "sample.png").read_bytes())
+                    self.assertFalse(provenance_database_path(dataset).exists())
+                finally:
+                    database.close()
+                    service.close()
+
+    def test_provenance_file_checks_are_bounded_and_keep_database_and_progress_on_owner(self):
+        import threading
+
+        active = peak = produced = finished = 0
+        guard = threading.Lock()
+        overlapped = threading.Event()
+        owner = threading.get_ident()
+        progress = []
+
+        def report(phase, checked, total):
+            self.assertEqual(threading.get_ident(), owner)
+            self.assertLessEqual(checked, finished)
+            progress.append((phase, checked, total))
+
+        def rows(_format):
+            nonlocal produced
+            for i in range(80):
+                self.assertEqual(threading.get_ident(), owner)
+                with guard:
+                    produced += 1
+                    self.assertLessEqual(produced - finished, 16)
+                yield str(i), {"json": ("input", "b" * 64), "txt": ("input", "b" * 64)}
+
+        def digest(_path):
+            nonlocal active, peak, finished
+            with guard:
+                active += 1
+                peak = max(peak, active)
+                if active > 1:
+                    overlapped.set()
+            self.assertTrue(overlapped.wait(timeout=2))
+            with guard:
+                active -= 1
+                finished += int(_path.suffix == ".txt")
+            return "b" * 64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            for i in range(80):
+                for suffix in (".json", ".txt"):
+                    (stage / f"{i}{suffix}").write_bytes(b"test")
+            coordinator = ExportCommitCoordinator(None, None, job_id="job", report=report)
+            coordinator._exported_total = 80
+            with (
+                patch.object(coordinator, "_artifacts", rows),
+                patch("anima_core.export_commit.ReplaceOverlayWriter") as writer,
+                patch("anima_core.export_commit.sha256_file", digest),
+            ):
+                writer.return_value.provenance.return_value = "a" * 64
+                results = list(coordinator._provenance_changes(stage, "both"))
+            self.assertEqual([str(i) for i in range(80)], [change.annotation_key for change in results])
+            self.assertEqual((80, 0), (finished, active))
+            self.assertIn(peak, range(2, 5))
+            self.assertEqual([("applying_provenance", 0, 80), ("applying_provenance", 80, 80)], progress)
 
     def test_commit_records_replace_provenance_for_the_final_json(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

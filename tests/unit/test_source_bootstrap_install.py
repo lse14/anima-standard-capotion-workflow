@@ -334,6 +334,9 @@ class SourceBootstrapInstallTests(unittest.TestCase):
         shared_source = root / "shared" / "anima_caption_format" / "anima_caption_format"
         shared_source.mkdir(parents=True)
         (shared_source / "__init__.py").write_text("VALUE = 'format'\n", encoding="ascii")
+        dictionary_source = root / "shared" / "anima_dictionary" / "anima_dictionary"
+        dictionary_source.mkdir(parents=True)
+        (dictionary_source / "__init__.py").write_text("VALUE = 'dictionary'\n", encoding="ascii")
         wheel = root / "core.whl"
         with zipfile.ZipFile(wheel, "w") as archive:
             archive.writestr("fixture_pkg/__init__.py", "VALUE = 1\n")
@@ -1391,6 +1394,9 @@ class SourceBootstrapInstallTests(unittest.TestCase):
             shared_source = root / "shared" / "anima_caption_format" / "anima_caption_format"
             shared_source.mkdir(parents=True)
             (shared_source / "__init__.py").write_text("VALUE = 'format'\n", encoding="ascii")
+            dictionary_source = root / "shared" / "anima_dictionary" / "anima_dictionary"
+            dictionary_source.mkdir(parents=True)
+            (dictionary_source / "__init__.py").write_text("VALUE = 'dictionary'\n", encoding="ascii")
             wheel = root / "core.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
                 archive.writestr("fixture_pkg/__init__.py", "VALUE = 1\n")
@@ -1585,6 +1591,9 @@ class SourceBootstrapInstallTests(unittest.TestCase):
             shared_source = root / "shared" / "anima_caption_format" / "anima_caption_format"
             shared_source.mkdir(parents=True)
             (shared_source / "__init__.py").write_text("VALUE = 'format'\n", encoding="ascii")
+            dictionary_source = root / "shared" / "anima_dictionary" / "anima_dictionary"
+            dictionary_source.mkdir(parents=True)
+            (dictionary_source / "__init__.py").write_text("VALUE = 'dictionary'\n", encoding="ascii")
             source_resource = root / "resource-library" / "fixture-resource"
             source_resource.mkdir(parents=True)
             (source_resource / "resource.json").write_bytes(source_payload)

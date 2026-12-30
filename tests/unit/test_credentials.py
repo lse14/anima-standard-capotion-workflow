@@ -24,6 +24,24 @@ class CredentialStoreTests(unittest.TestCase):
             store.delete("nl-api-default")
             self.assertFalse((Path(temporary) / "nl-api-default.dpapi").exists())
 
+    def test_invalid_names_rejected_before_io_and_existing_temporary_is_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "keys"
+            store = DpapiCredentialStore(root)
+            with self.assertRaises(CredentialStoreError):
+                store.save("../escape", "secret")
+            self.assertFalse(root.exists())
+            for reference in ("con", "NUL.foo", "lPt1", "Com3.suffix"):
+                with self.subTest(reference=reference), self.assertRaises(CredentialStoreError):
+                    store._name(reference)
+            root.mkdir()
+            unrelated = root / "key.tmp"
+            unrelated.write_bytes(b"no overwrite")
+            store.save("key", "first")
+            store.save("key", "second")
+            self.assertEqual("second", store.load("key"))
+            self.assertEqual(b"no overwrite", unrelated.read_bytes())
+
     def test_reference_and_secret_limits_are_enforced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = DpapiCredentialStore(Path(temporary))

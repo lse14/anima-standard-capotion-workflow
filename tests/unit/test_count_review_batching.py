@@ -64,8 +64,11 @@ class _Writer:
     def __init__(self) -> None:
         self.writes: list[int] = []
 
-    def write(self, lease: WorkLease, **_kwargs: object) -> None:
-        self.writes.append(lease.sampleId)
+    def write_batch(self, scheduler: _Scheduler, updates: list[tuple[WorkLease, str, str]]) -> None:
+        for lease, key, count in updates:
+            assert key == f"sample-{lease.sampleId}" and count == "solo"
+            self.writes.append(lease.sampleId)
+            scheduler.complete(lease)
 
 
 class CountReviewBatchingTests(unittest.TestCase):

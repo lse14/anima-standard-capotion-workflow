@@ -18,6 +18,10 @@ class PolicyError(ValueError):
     pass
 
 
+class ArtistPathError(PolicyError):
+    pass
+
+
 @dataclass(frozen=True)
 class CoupledProbabilities:
     dropNl: float
@@ -109,9 +113,11 @@ def artist_from_validated_image_path(
     first, separator, _ = normalized.partition("\\")
     if not separator:
         if artist_root_name is None:
-            raise PolicyError("flat image is missing its validated artist root name")
+            raise ArtistPathError("flat image is missing its validated artist root name")
         first = artist_root_name
-    artist = first.split("_", 1)[1]
+    prefix, _, artist = first.partition("_")
+    if not prefix.isdecimal() or not artist or artist != artist.strip():
+        raise ArtistPathError("artist folder must use the number_artist form")
     return _format_artist_name(artist, add_at_prefix=add_at_prefix)
 
 

@@ -250,18 +250,27 @@ class WorkerRuntimeSyncScriptContractTests(unittest.TestCase):
 @unittest.skipUnless((ROOT / "core" / "src" / "anima_core").is_dir(), "source tree is not present")
 class AssembledRuntimeDriftTests(unittest.TestCase):
     def test_shared_caption_format_is_byte_identical_and_manifested_for_each_owner(self) -> None:
-        self.assertTrue(SHARED_CAPTION_SOURCE.is_dir(), "shared caption format source is missing")
-        source_modules = {path.relative_to(SHARED_CAPTION_SOURCE).as_posix() for path in SHARED_CAPTION_SOURCE.rglob("*.py")}
-        for runtime_id in _selected_shared_caption_runtimes():
+        self._check_shared_package(SHARED_CAPTION_SOURCE, _selected_shared_caption_runtimes())
+
+    def test_shared_dictionary_reader_is_manifested_for_both_owners(self) -> None:
+        source = ROOT / "shared" / "anima_dictionary" / "anima_dictionary"
+        owners = tuple(runtime for runtime in ("core", "classify-e621") if runtime in _selected_runtime_packages())
+        self._check_shared_package(source, owners)
+
+    def _check_shared_package(self, package: Path, owners: tuple[str, ...]) -> None:
+        self.assertTrue(package.is_dir(), f"shared {package.name} source is missing")
+        source_modules = {path.relative_to(package).as_posix() for path in package.rglob("*.py")}
+        self.assertTrue(source_modules)
+        for runtime_id in owners:
             with self.subTest(runtime_id=runtime_id):
-                assembled_root = INSTALL_ROOT / "runtimes" / runtime_id / "Lib" / "site-packages" / "anima_caption_format"
-                self.assertTrue(assembled_root.is_dir(), f"{runtime_id} shared caption format is not assembled")
+                assembled_root = INSTALL_ROOT / "runtimes" / runtime_id / "Lib" / "site-packages" / package.name
+                self.assertTrue(assembled_root.is_dir(), f"{runtime_id} {package.name} is not assembled")
                 assembled_modules = {path.relative_to(assembled_root).as_posix() for path in assembled_root.rglob("*.py")}
                 self.assertEqual(source_modules, assembled_modules)
                 manifest = json.loads((INSTALL_ROOT / "manifests" / "runtimes" / f"{runtime_id}.json").read_text(encoding="utf-8"))
                 critical = manifest["runtime"]["criticalFilesSha256"]
                 for relative in source_modules:
-                    source = SHARED_CAPTION_SOURCE / relative
+                    source = package / relative
                     assembled = assembled_root / relative
                     self.assertTrue(filecmp.cmp(source, assembled, shallow=False), relative)
                     manifest_relative = str(assembled.relative_to(INSTALL_ROOT)).replace("/", "\\")

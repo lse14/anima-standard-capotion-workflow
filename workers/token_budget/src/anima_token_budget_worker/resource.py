@@ -79,6 +79,8 @@ def _safe_child(root: Path, relative: str) -> Path:
 
 
 def _load_tokenizer(path: Path) -> object:
+    # Bound the native tokenizer pool inside this worker only.
+    os.environ.setdefault("RAYON_NUM_THREADS", str(max(1, min(4, (os.cpu_count() or 1) - 1))))
     try:
         from tokenizers import Tokenizer
     except ImportError as exc:
